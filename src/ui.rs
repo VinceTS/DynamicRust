@@ -1,5 +1,5 @@
-use crate::audio::{AudioDevice, VolumeState};
-use crate::config::{AppConfig, DisplayPresetConfig};
+use crate::audio::{AppAudioSession, AudioDevice, VolumeState};
+use crate::config::{AppConfig, CustomShortcut, DisplayPresetConfig, ShortcutAction};
 use crate::display::{AspectFilter, DisplayMode, DisplayScaling, MonitorDisplay};
 use crate::i18n::{self, Lang};
 use crate::ime::ImeMethod;
@@ -12,8 +12,8 @@ use crate::system::SystemStats;
 use std::collections::BTreeMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub const CANVAS_W: f32 = 640.0;
-pub const CANVAS_H: f32 = 460.0;
+pub const CANVAS_W: f32 = 660.0;
+pub const CANVAS_H: f32 = 480.0;
 pub const BOTTOM_PAD: f32 = 5.0;
 
 /// True 2nd-order spring-damper for buttery, momentum-preserving Apple Dynamic Island physics.
@@ -77,6 +77,7 @@ pub enum StudioTab {
     Engine,
     Glass,
     Island,
+    Shortcuts,
     Tools,
 }
 
@@ -86,12 +87,159 @@ impl StudioTab {
             Self::Engine => 0,
             Self::Glass => 1,
             Self::Island => 2,
-            Self::Tools => 3,
+            Self::Shortcuts => 3,
+            Self::Tools => 4,
         }
     }
 }
 
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AudioMixerTab {
+    Devices,
+    Apps,
+}
+
+impl AudioMixerTab {
+    fn index(self) -> usize {
+        match self {
+            Self::Devices => 0,
+            Self::Apps => 1,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ShortcutDraft {
+    pub editing_id: Option<String>,
+    pub name: String,
+    pub hotkey: String,
+    pub kind: String, // "url" | "app" | "display" | "audio" | "mute" | "island"
+    pub target: String,
+    pub disp_width: u32,
+    pub disp_height: u32,
+    pub disp_scaling: String,
+}
+
+impl ShortcutDraft {
+    pub fn new_default() -> Self {
+        Self {
+            editing_id: None,
+            name: String::new(),
+            hotkey: String::new(),
+            kind: "url".to_string(),
+            target: "https://".to_string(),
+            disp_width: 1440,
+            disp_height: 1080,
+            disp_scaling: "stretch".to_string(),
+        }
+    }
+
+    pub fn from_shortcut(sc: &CustomShortcut) -> Self {
+        let mut d = Self {
+            editing_id: Some(sc.id.clone()),
+            name: sc.name.clone(),
+            hotkey: sc.hotkey.clone(),
+            kind: sc.action.kind_code().to_string(),
+            target: String::new(),
+            disp_width: 1440,
+            disp_height: 1080,
+            disp_scaling: "stretch".to_string(),
+        };
+        match &sc.action {
+            ShortcutAction::OpenUrl { url } => d.target = url.clone(),
+            ShortcutAction::LaunchApp { path } => d.target = path.clone(),
+            ShortcutAction::SwitchDisplay {
+                width,
+                height,
+                scaling,
+                ..
+            } => {
+                d.disp_width = *width;
+                d.disp_height = *height;
+                d.disp_scaling = scaling.clone();
+            }
+            ShortcutAction::SwitchAudioDevice { device_name_hint } => {
+                d.target = device_name_hint.clone();
+            }
+            ShortcutAction::ToggleMute | ShortcutAction::ToggleIsland => {}
+        }
+        d
+    }
+
+    pub fn into_shortcut(self) -> CustomShortcut {
+        let id = self.editing_id.unwrap_or_else(|| {
+            let ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            format!("sc-{ts}")
+        });
+        let action = match self.kind.as_str() {
+            "app" => ShortcutAction::LaunchApp {
+                path: self.target.trim().to_string(),
+            },
+            "display" => ShortcutAction::SwitchDisplay {
+                device_name: String::new(),
+                width: self.disp_width,
+                height: self.disp_height,
+                hz: 0,
+                scaling: self.disp_scaling,
+            },
+            "audio" => ShortcutAction::SwitchAudioDevice {
+                device_name_hint: self.target.trim().to_string(),
+            },
+            "mute" => ShortcutAction::ToggleMute,
+            "island" => ShortcutAction::ToggleIsland,
+            _ => ShortcutAction::OpenUrl {
+                url: crate::shortcuts::normalize_url(&self.target)
+                    .unwrap_or_else(|| "https://www.google.com".to_string()),
+            },
+        };
+        let name = if self.name.trim().is_empty() {
+            match &action {
+                ShortcutAction::OpenUrl { url } => url
+                    .trim_start_matches("https://")
+                    .trim_start_matches("http://")
+                    .trim_start_matches("www.")
+                    .split('/')
+                    .next()
+                    .unwrap_or("Website")
+                    .to_string(),
+                ShortcutAction::LaunchApp { path } => path
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or("App")
+                    .trim_end_matches(".exe")
+                    .to_string(),
+                ShortcutAction::SwitchDisplay { width, height, .. } => {
+                    if *width == 0 || *height == 0 {
+                        "16:9 Native".to_string()
+                    } else {
+                        format!(
+                            "{}×{} {}",
+                            width,
+                            height,
+                            crate::display::compute_aspect_label(*width, *height)
+                        )
+                    }
+                }
+                ShortcutAction::SwitchAudioDevice { .. } => "Switch Audio".to_string(),
+                ShortcutAction::ToggleMute => "Mute Audio".to_string(),
+                ShortcutAction::ToggleIsland => "Toggle Island".to_string(),
+            }
+        } else {
+            self.name.trim().to_string()
+        };
+        CustomShortcut {
+            id,
+            name,
+            hotkey: self.hotkey.trim().to_string(),
+            action,
+            enabled: true,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum SystemHudKind {
     CapsLock(bool),
@@ -102,11 +250,14 @@ pub enum SystemHudKind {
     FocusComplete,
     ImeMode { vietnamese: bool, method: String },
     DisplayChanged(String),
+    ShortcutTriggered(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExpandedPanel {
     Media,
+    Audio,
+    Shortcuts,
     Display,
     Ime,
     Focus,
@@ -115,8 +266,10 @@ pub enum ExpandedPanel {
 }
 
 impl ExpandedPanel {
-    pub const ALL: [ExpandedPanel; 6] = [
+    pub const ALL: [ExpandedPanel; 8] = [
         ExpandedPanel::Media,
+        ExpandedPanel::Audio,
+        ExpandedPanel::Shortcuts,
         ExpandedPanel::Display,
         ExpandedPanel::Ime,
         ExpandedPanel::Focus,
@@ -127,11 +280,13 @@ impl ExpandedPanel {
     fn index(self) -> usize {
         match self {
             Self::Media => 0,
-            Self::Display => 1,
-            Self::Ime => 2,
-            Self::Focus => 3,
-            Self::Shelf => 4,
-            Self::Perf => 5,
+            Self::Audio => 1,
+            Self::Shortcuts => 2,
+            Self::Display => 3,
+            Self::Ime => 4,
+            Self::Focus => 5,
+            Self::Shelf => 6,
+            Self::Perf => 7,
         }
     }
 }
@@ -160,12 +315,16 @@ pub enum FieldId {
     AutoCollapse,
     NotifDuration,
     IslandScale,
+    ShortcutName,
+    ShortcutTarget,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SliderId {
     Seek,
     Volume,
+    DeviceVolume(usize),
+    AppVolume(usize),
     AnimSpeed,
     LyricsTransSpeed,
     LyricsOffset,
@@ -191,6 +350,29 @@ pub enum WidgetAction {
     ToggleMute,
     ToggleAudioPicker,
     SelectAudioDevice(String),
+    SetAudioTab(AudioMixerTab),
+    RefreshAudioAll,
+    ToggleDeviceMute(String),
+    ToggleAppMute(String),
+    // Custom Global Shortcuts controls
+    RunShortcut(String),
+    ToggleShortcutEnabled(String),
+    DeleteShortcut(String),
+    OpenShortcutNew,
+    OpenShortcutEdit(String),
+    CancelShortcutEdit,
+    SaveShortcutEdit,
+    SetDraftKind(&'static str),
+    SetDraftTarget(&'static str, &'static str),
+    SetDraftDisplayPreset {
+        width: u32,
+        height: u32,
+        scaling: &'static str,
+    },
+    SetDraftDisplayScaling(&'static str),
+    StartRecordHotkey,
+    ClearDraftHotkey,
+    BrowseShortcutApp,
     OpenStudio,
     CloseStudio,
     CollapseAll,
@@ -300,9 +482,21 @@ pub enum UiEffect {
     SetVolume(u32),
     AdjustVolume(i32),
     ToggleMute,
-    RefreshAudioDevices,
+    RefreshAudioAll,
     SetAudioOutputDevice(String),
-    #[allow(dead_code)]
+    SetDeviceVolume {
+        device_id: String,
+        level: u32,
+    },
+    ToggleDeviceMute(String),
+    SetAppVolume {
+        app_key: String,
+        level: u32,
+    },
+    ToggleAppMute(String),
+    SyncHotkeys,
+    ExecuteShortcut(CustomShortcut),
+    BrowseShortcutApp,
     ApplyGhostMode(bool),
     ApplyStartWithWindows(bool),
     ActivateNotification {
@@ -356,6 +550,18 @@ pub struct UiState {
     pub lyrics: TrackLyrics,
     pub volume: VolumeState,
     pub audio_devices: Vec<AudioDevice>,
+    pub app_sessions: Vec<AppAudioSession>,
+    pub audio_tab: AudioMixerTab,
+    pub audio_tab_anim: f32,
+    pub audio_scroll_y: f32,
+    pub audio_target_scroll_y: f32,
+    pub audio_max_scroll: f32,
+    pub shortcuts_scroll_y: f32,
+    pub shortcuts_target_scroll_y: f32,
+    pub shortcuts_max_scroll: f32,
+    pub shortcut_draft: Option<ShortcutDraft>,
+    pub recording_hotkey: bool,
+    pub hotkey_conflicts: Vec<String>,
     pub stats: SystemStats,
 
     // Per-monitor Display Switcher state
@@ -495,8 +701,9 @@ pub struct UiState {
     pub dirty: bool,
 }
 
+// Authentic Apple macOS System Accent Colors (Blue, Purple, Pink, Red, Orange, Yellow, Green, Graphite)
 const ACCENT_PALETTE: [&str; 8] = [
-    "#38bdf8", "#60a5fa", "#a78bfa", "#f472b6", "#34d399", "#fb923c", "#facc15", "#ffffff",
+    "#0A84FF", "#BF5AF2", "#FF375F", "#FF453A", "#FF9F0A", "#FFD60A", "#30D158", "#98989D",
 ];
 
 impl UiState {
@@ -510,6 +717,18 @@ impl UiState {
             lyrics: TrackLyrics::default(),
             volume: VolumeState::default(),
             audio_devices: Vec::new(),
+            app_sessions: Vec::new(),
+            audio_tab: AudioMixerTab::Devices,
+            audio_tab_anim: 0.0,
+            audio_scroll_y: 0.0,
+            audio_target_scroll_y: 0.0,
+            audio_max_scroll: 0.0,
+            shortcuts_scroll_y: 0.0,
+            shortcuts_target_scroll_y: 0.0,
+            shortcuts_max_scroll: 0.0,
+            shortcut_draft: None,
+            recording_hotkey: false,
+            hotkey_conflicts: Vec::new(),
             stats: SystemStats::default(),
             monitors: Vec::new(),
             selected_monitor_idx: 0,
@@ -624,7 +843,7 @@ impl UiState {
             fps_last_sample: Instant::now(),
             art_id: 0,
             art: None,
-            widgets: Vec::with_capacity(64),
+            widgets: Vec::with_capacity(96),
             lyrics_stage_rect: None,
             capsule_rect: RectF {
                 x: init_x,
@@ -640,6 +859,81 @@ impl UiState {
         s.capsule_rect.x = s.cur_x;
         s.capsule_rect.y = s.capsule_y(s.cur_h);
         s
+    }
+
+    pub fn set_app_sessions(&mut self, sessions: Vec<AppAudioSession>) {
+        if self.app_sessions != sessions {
+            self.app_sessions = sessions;
+            self.dirty = true;
+        }
+    }
+
+    pub fn set_hotkey_conflicts(&mut self, conflicts: Vec<String>) {
+        if self.hotkey_conflicts != conflicts {
+            self.hotkey_conflicts = conflicts;
+            self.dirty = true;
+        }
+    }
+
+    pub fn on_hotkey_recorded(&mut self, hotkey: Option<String>) -> Vec<UiEffect> {
+        self.recording_hotkey = false;
+        if let (Some(ref mut draft), Some(hk)) = (&mut self.shortcut_draft, hotkey) {
+            draft.hotkey = hk;
+        }
+        self.dirty = true;
+        vec![UiEffect::SetFocusable(self.focused_field.is_some())]
+    }
+
+    pub fn on_clipboard_paste(&mut self, text: &str) {
+        let Some(field) = self.focused_field else {
+            return;
+        };
+        let cleaned = text.trim();
+        if cleaned.is_empty() {
+            return;
+        }
+        match field {
+            FieldId::ShortcutName => {
+                let mut next = format!("{}{}", self.edit_buffer, cleaned);
+                next.truncate(next.char_indices().nth(48).map(|(i, _)| i).unwrap_or(next.len()));
+                self.edit_buffer = next;
+                if let Some(ref mut d) = self.shortcut_draft {
+                    d.name = self.edit_buffer.clone();
+                }
+                self.dirty = true;
+            }
+            FieldId::ShortcutTarget => {
+                self.edit_buffer = cleaned.chars().take(260).collect();
+                if let Some(ref mut d) = self.shortcut_draft {
+                    d.target = self.edit_buffer.clone();
+                }
+                self.dirty = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn on_browse_app_selected(&mut self, path: String) {
+        if let Some(ref mut draft) = self.shortcut_draft {
+            draft.target = path.clone();
+            if draft.name.trim().is_empty() {
+                let stem = path
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(&path)
+                    .trim_end_matches(".exe")
+                    .trim_end_matches(".EXE")
+                    .trim_end_matches(".lnk")
+                    .trim_end_matches(".LNK");
+                if !stem.is_empty() {
+                    draft.name = stem.to_string();
+                }
+            }
+            if self.focused_field == Some(FieldId::ShortcutTarget) {
+                self.edit_buffer = draft.target.clone();
+            }
+            self.dirty = true;
+        }
     }
 
     pub fn set_monitors(&mut self, monitors: Vec<MonitorDisplay>) {
@@ -884,6 +1178,7 @@ impl UiState {
                 SystemHudKind::FocusComplete
                     | SystemHudKind::ImeMode { .. }
                     | SystemHudKind::DisplayChanged(_)
+                    | SystemHudKind::ShortcutTriggered(_)
             )
         {
             return;
@@ -893,6 +1188,7 @@ impl UiState {
             | SystemHudKind::DeviceConnected(_)
             | SystemHudKind::DeviceDisconnected(_)
             | SystemHudKind::DisplayChanged(_) => 2400,
+            SystemHudKind::ShortcutTriggered(_) => 1800,
             SystemHudKind::ImeMode { .. } => 1400,
             SystemHudKind::CapsLock(_)
             | SystemHudKind::NumLock(_)
@@ -1203,28 +1499,36 @@ impl UiState {
     pub fn target_size(&self) -> (f32, f32, f32) {
         let scale = self.config.scale.clamp(0.85, 1.25);
         if self.show_studio() {
-            // Keep Studio at crisp 1.0x so controls never shrink or clip
-            (552.0, 422.0, 26.0)
+            // Spacious macOS System Settings window dimensions
+            (580.0, 444.0, 22.0)
         } else if self.show_now_playing() {
-            let w = (468.0 * scale).min(CANVAS_W - 16.0);
+            let w = (496.0 * scale).min(CANVAS_W - 16.0);
             let h = match self.expanded_panel {
-                ExpandedPanel::Focus | ExpandedPanel::Perf => 204.0 * scale,
+                ExpandedPanel::Focus | ExpandedPanel::Perf => 206.0 * scale,
+                ExpandedPanel::Audio => 294.0 * scale,
+                ExpandedPanel::Shortcuts => {
+                    if self.shortcut_draft.is_some() {
+                        316.0 * scale
+                    } else {
+                        276.0 * scale
+                    }
+                }
                 ExpandedPanel::Display => {
                     let revert_extra = if self.display_revert.is_some() { 38.0 } else { 0.0 };
                     let base = if self.display_show_all_modes {
-                        296.0
+                        298.0
                     } else {
-                        258.0
+                        260.0
                     };
                     (base + revert_extra) * scale
                 }
-                ExpandedPanel::Ime => 238.0 * scale,
+                ExpandedPanel::Ime => 240.0 * scale,
                 ExpandedPanel::Shelf => {
                     if self.config.pinned_files.is_empty() {
-                        182.0 * scale
+                        186.0 * scale
                     } else {
                         let rows = self.config.pinned_files.len().clamp(1, 5) as f32;
-                        (128.0 + rows * 34.0).max(174.0) * scale
+                        (130.0 + rows * 34.0).max(176.0) * scale
                     }
                 }
                 ExpandedPanel::Media => {
@@ -1233,7 +1537,7 @@ impl UiState {
                     } else {
                         0.0
                     };
-                    let base_h = 186.0 * scale + lyrics_extra;
+                    let base_h = 188.0 * scale + lyrics_extra;
                     let picker_extra = if self.audio_picker_open {
                         let count = self.audio_devices.len().clamp(1, 5) as f32;
                         34.0 + count * 34.0 + 10.0
@@ -1243,7 +1547,7 @@ impl UiState {
                     base_h + picker_extra
                 }
             };
-            (w, h.min(CANVAS_H - 16.0), 26.0 * scale)
+            (w, h.min(CANVAS_H - 16.0), 24.0 * scale)
         } else if self.show_vol_hud() {
             (
                 (288.0 * scale).min(CANVAS_W - 16.0),
@@ -1252,7 +1556,8 @@ impl UiState {
             )
         } else if self.show_system_hud() {
             let hud_w = match self.system_hud.as_ref().map(|(k, _)| k) {
-                Some(SystemHudKind::DisplayChanged(_)) => 342.0,
+                Some(SystemHudKind::DisplayChanged(_)) => 348.0,
+                Some(SystemHudKind::ShortcutTriggered(_)) => 316.0,
                 Some(SystemHudKind::ImeMode { .. }) => 264.0,
                 _ => 276.0,
             };
@@ -1370,11 +1675,20 @@ impl UiState {
         let mon_tab_moving = self.show_now_playing()
             && self.expanded_panel == ExpandedPanel::Display
             && (self.mon_tab_anim - self.selected_monitor_idx as f32).abs() > 0.005;
+        let audio_tab_moving = self.show_now_playing()
+            && self.expanded_panel == ExpandedPanel::Audio
+            && (self.audio_tab_anim - self.audio_tab.index() as f32).abs() > 0.005;
         let studio_scroll_moving =
             self.show_studio() && (self.scroll_y - self.target_scroll_y).abs() > 0.25;
         let disp_scroll_moving = self.show_now_playing()
             && self.expanded_panel == ExpandedPanel::Display
             && (self.display_scroll_y - self.display_target_scroll_y).abs() > 0.25;
+        let audio_scroll_moving = self.show_now_playing()
+            && self.expanded_panel == ExpandedPanel::Audio
+            && (self.audio_scroll_y - self.audio_target_scroll_y).abs() > 0.25;
+        let sc_scroll_moving = self.show_now_playing()
+            && self.expanded_panel == ExpandedPanel::Shortcuts
+            && (self.shortcuts_scroll_y - self.shortcuts_target_scroll_y).abs() > 0.25;
         let toggle_moving = self
             .toggle_anims
             .values()
@@ -1382,8 +1696,11 @@ impl UiState {
         panel_moving
             || studio_tab_moving
             || mon_tab_moving
+            || audio_tab_moving
             || studio_scroll_moving
             || disp_scroll_moving
+            || audio_scroll_moving
+            || sc_scroll_moving
             || toggle_moving
     }
 
@@ -1818,6 +2135,8 @@ impl UiState {
             self.mon_tab_anim = self.selected_monitor_idx as f32;
             self.scroll_y = self.target_scroll_y;
             self.display_scroll_y = self.display_target_scroll_y;
+            self.audio_scroll_y = self.audio_target_scroll_y;
+            self.shortcuts_scroll_y = self.shortcuts_target_scroll_y;
         } else {
             let expanding_w = tw > self.w_spring.pos + 4.0;
             let expanding_h = th > self.h_spring.pos + 4.0;
@@ -1858,6 +2177,16 @@ impl UiState {
                 (self.display_target_scroll_y - self.display_scroll_y) * scroll_alpha;
             if (self.display_scroll_y - self.display_target_scroll_y).abs() < 0.25 {
                 self.display_scroll_y = self.display_target_scroll_y;
+            }
+            self.audio_scroll_y +=
+                (self.audio_target_scroll_y - self.audio_scroll_y) * scroll_alpha;
+            if (self.audio_scroll_y - self.audio_target_scroll_y).abs() < 0.25 {
+                self.audio_scroll_y = self.audio_target_scroll_y;
+            }
+            self.shortcuts_scroll_y +=
+                (self.shortcuts_target_scroll_y - self.shortcuts_scroll_y) * scroll_alpha;
+            if (self.shortcuts_scroll_y - self.shortcuts_target_scroll_y).abs() < 0.25 {
+                self.shortcuts_scroll_y = self.shortcuts_target_scroll_y;
             }
         }
 
@@ -2093,10 +2422,13 @@ impl UiState {
                 }
                 WidgetAction::ToggleMute => effects.push(UiEffect::ToggleMute),
                 WidgetAction::ToggleAudioPicker => {
-                    self.audio_picker_open = !self.audio_picker_open;
-                    self.picker_scroll_y = 0.0;
-                    if self.audio_picker_open {
-                        effects.push(UiEffect::RefreshAudioDevices);
+                    if self.expanded_panel == ExpandedPanel::Audio {
+                        self.switch_expanded_panel(ExpandedPanel::Media);
+                    } else {
+                        self.switch_expanded_panel(ExpandedPanel::Audio);
+                        self.audio_scroll_y = 0.0;
+                        self.audio_target_scroll_y = 0.0;
+                        effects.push(UiEffect::RefreshAudioAll);
                     }
                 }
                 WidgetAction::SelectAudioDevice(id) => {
@@ -2105,16 +2437,161 @@ impl UiState {
                     }
                     effects.push(UiEffect::SetAudioOutputDevice(id));
                 }
+                WidgetAction::SetAudioTab(tab) => {
+                    self.audio_tab = tab;
+                    self.audio_scroll_y = 0.0;
+                    self.audio_target_scroll_y = 0.0;
+                    effects.push(UiEffect::RefreshAudioAll);
+                }
+                WidgetAction::RefreshAudioAll => {
+                    effects.push(UiEffect::RefreshAudioAll);
+                }
+                WidgetAction::ToggleDeviceMute(id) => {
+                    if let Some(dev) = self.audio_devices.iter_mut().find(|d| d.id == id) {
+                        dev.muted = !dev.muted;
+                    }
+                    effects.push(UiEffect::ToggleDeviceMute(id));
+                }
+                WidgetAction::ToggleAppMute(key) => {
+                    if let Some(app) = self.app_sessions.iter_mut().find(|s| s.key == key) {
+                        app.muted = !app.muted;
+                    }
+                    effects.push(UiEffect::ToggleAppMute(key));
+                }
+                WidgetAction::RunShortcut(id) => {
+                    if let Some(sc) = self.config.shortcuts.iter().find(|s| s.id == id).cloned() {
+                        effects.push(UiEffect::ExecuteShortcut(sc));
+                    }
+                }
+                WidgetAction::ToggleShortcutEnabled(id) => {
+                    if let Some(sc) = self.config.shortcuts.iter_mut().find(|s| s.id == id) {
+                        sc.enabled = !sc.enabled;
+                        effects.push(UiEffect::SaveConfig);
+                        effects.push(UiEffect::SyncHotkeys);
+                    }
+                }
+                WidgetAction::DeleteShortcut(id) => {
+                    self.config.shortcuts.retain(|s| s.id != id);
+                    if self
+                        .shortcut_draft
+                        .as_ref()
+                        .and_then(|d| d.editing_id.as_deref())
+                        == Some(id.as_str())
+                    {
+                        self.shortcut_draft = None;
+                        self.recording_hotkey = false;
+                    }
+                    effects.push(UiEffect::SaveConfig);
+                    effects.push(UiEffect::SyncHotkeys);
+                }
+                WidgetAction::OpenShortcutNew => {
+                    self.shortcut_draft = Some(ShortcutDraft::new_default());
+                    self.recording_hotkey = false;
+                }
+                WidgetAction::OpenShortcutEdit(id) => {
+                    if let Some(sc) = self.config.shortcuts.iter().find(|s| s.id == id) {
+                        self.shortcut_draft = Some(ShortcutDraft::from_shortcut(sc));
+                        self.recording_hotkey = false;
+                    }
+                }
+                WidgetAction::CancelShortcutEdit => {
+                    self.shortcut_draft = None;
+                    self.recording_hotkey = false;
+                    self.focused_field = None;
+                    effects.push(UiEffect::SetFocusable(false));
+                }
+                WidgetAction::SaveShortcutEdit => {
+                    if let Some(draft) = self.shortcut_draft.take() {
+                        let sc = draft.into_shortcut();
+                        if let Some(existing) =
+                            self.config.shortcuts.iter_mut().find(|s| s.id == sc.id)
+                        {
+                            *existing = sc;
+                        } else {
+                            self.config.shortcuts.push(sc);
+                        }
+                        self.recording_hotkey = false;
+                        self.focused_field = None;
+                        effects.push(UiEffect::SetFocusable(false));
+                        effects.push(UiEffect::SaveConfig);
+                        effects.push(UiEffect::SyncHotkeys);
+                    }
+                }
+                WidgetAction::SetDraftKind(kind) => {
+                    if let Some(ref mut d) = self.shortcut_draft {
+                        d.kind = kind.to_string();
+                        if kind == "url" && d.target.trim().is_empty() {
+                            d.target = "https://".to_string();
+                        } else if kind == "app" && d.target == "https://" {
+                            d.target.clear();
+                        }
+                    }
+                }
+                WidgetAction::SetDraftTarget(name, target) => {
+                    if let Some(ref mut d) = self.shortcut_draft {
+                        if d.name.trim().is_empty() {
+                            d.name = name.to_string();
+                        }
+                        d.target = target.to_string();
+                        if self.focused_field == Some(FieldId::ShortcutTarget) {
+                            self.edit_buffer = d.target.clone();
+                        }
+                    }
+                }
+                WidgetAction::SetDraftDisplayPreset {
+                    width,
+                    height,
+                    scaling,
+                } => {
+                    if let Some(ref mut d) = self.shortcut_draft {
+                        d.disp_width = width;
+                        d.disp_height = height;
+                        d.disp_scaling = scaling.to_string();
+                        if d.name.trim().is_empty() {
+                            d.name = if width == 0 {
+                                "16:9 Native".to_string()
+                            } else {
+                                format!(
+                                    "{}×{} {}",
+                                    width,
+                                    height,
+                                    crate::display::compute_aspect_label(width, height)
+                                )
+                            };
+                        }
+                    }
+                }
+                WidgetAction::SetDraftDisplayScaling(sc) => {
+                    if let Some(ref mut d) = self.shortcut_draft {
+                        d.disp_scaling = sc.to_string();
+                    }
+                }
+                WidgetAction::StartRecordHotkey => {
+                    self.recording_hotkey = true;
+                    self.focused_field = None;
+                    effects.push(UiEffect::SetFocusable(true));
+                }
+                WidgetAction::ClearDraftHotkey => {
+                    self.recording_hotkey = false;
+                    if let Some(ref mut d) = self.shortcut_draft {
+                        d.hotkey.clear();
+                    }
+                }
+                WidgetAction::BrowseShortcutApp => {
+                    effects.push(UiEffect::BrowseShortcutApp);
+                }
                 WidgetAction::OpenStudio => {
                     self.expanded = true;
                     self.settings_open = true;
                     self.audio_picker_open = false;
+                    self.recording_hotkey = false;
                     self.scroll_y = 0.0;
                     self.target_scroll_y = 0.0;
                 }
                 WidgetAction::CloseStudio => {
                     self.settings_open = false;
                     self.focused_field = None;
+                    self.recording_hotkey = false;
                     effects.push(UiEffect::SetFocusable(false));
                 }
                 WidgetAction::CollapseAll => {
@@ -2122,6 +2599,7 @@ impl UiState {
                     self.expanded = false;
                     self.audio_picker_open = false;
                     self.focused_field = None;
+                    self.recording_hotkey = false;
                     self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
                     effects.push(UiEffect::SetFocusable(false));
                 }
@@ -2129,6 +2607,7 @@ impl UiState {
                     self.studio_tab = tab;
                     self.scroll_y = 0.0;
                     self.target_scroll_y = 0.0;
+                    self.recording_hotkey = false;
                 }
                 WidgetAction::TrimRam => effects.push(UiEffect::TrimRam),
                 WidgetAction::ResetConfig => effects.push(UiEffect::ResetConfig),
@@ -2305,6 +2784,10 @@ impl UiState {
                     self.switch_expanded_panel(panel);
                     if panel == ExpandedPanel::Display && self.monitors.is_empty() {
                         effects.push(UiEffect::RefreshMonitors);
+                    } else if panel == ExpandedPanel::Audio {
+                        self.audio_scroll_y = 0.0;
+                        self.audio_target_scroll_y = 0.0;
+                        effects.push(UiEffect::RefreshAudioAll);
                     }
                 }
                 WidgetAction::FocusToggleRun => {
@@ -2553,6 +3036,7 @@ impl UiState {
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::FocusField(field) => {
+                    self.recording_hotkey = false;
                     self.focused_field = Some(field);
                     self.edit_buffer = self.read_field_text(field);
                     effects.push(UiEffect::SetFocusable(true));
@@ -2623,6 +3107,28 @@ impl UiState {
                 (self.picker_scroll_y - (delta as f32) * 0.35).clamp(0.0, self.picker_max_scroll);
             self.dirty = true;
         } else if self.show_now_playing()
+            && self.expanded_panel == ExpandedPanel::Audio
+            && self.audio_max_scroll > 0.5
+        {
+            self.audio_target_scroll_y = (self.audio_target_scroll_y - (delta as f32) * 0.42)
+                .clamp(0.0, self.audio_max_scroll);
+            if self.config.reduce_motion {
+                self.audio_scroll_y = self.audio_target_scroll_y;
+            }
+            self.dirty = true;
+        } else if self.show_now_playing()
+            && self.expanded_panel == ExpandedPanel::Shortcuts
+            && self.shortcut_draft.is_none()
+            && self.shortcuts_max_scroll > 0.5
+        {
+            self.shortcuts_target_scroll_y = (self.shortcuts_target_scroll_y
+                - (delta as f32) * 0.42)
+                .clamp(0.0, self.shortcuts_max_scroll);
+            if self.config.reduce_motion {
+                self.shortcuts_scroll_y = self.shortcuts_target_scroll_y;
+            }
+            self.dirty = true;
+        } else if self.show_now_playing()
             && self.expanded_panel == ExpandedPanel::Display
             && self.display_show_all_modes
             && self.display_max_scroll > 0.5
@@ -2661,6 +3167,8 @@ impl UiState {
                 self.switch_expanded_panel(next);
                 if next == ExpandedPanel::Display && self.monitors.is_empty() {
                     effects.push(UiEffect::RefreshMonitors);
+                } else if next == ExpandedPanel::Audio {
+                    effects.push(UiEffect::RefreshAudioAll);
                 }
             }
         } else {
@@ -2672,6 +3180,9 @@ impl UiState {
 
     pub fn on_char(&mut self, ch: char) -> Vec<UiEffect> {
         let mut effects = Vec::new();
+        if self.recording_hotkey {
+            return effects;
+        }
         let Some(field) = self.focused_field else {
             return effects;
         };
@@ -2689,6 +3200,13 @@ impl UiState {
         }
         if ch == '\x08' {
             self.edit_buffer.pop();
+            if let Some(ref mut d) = self.shortcut_draft {
+                match field {
+                    FieldId::ShortcutName => d.name = self.edit_buffer.clone(),
+                    FieldId::ShortcutTarget => d.target = self.edit_buffer.clone(),
+                    _ => {}
+                }
+            }
             self.dirty = true;
             return effects;
         }
@@ -2696,6 +3214,8 @@ impl UiState {
             return effects;
         }
         let allowed = match field {
+            FieldId::ShortcutName => self.edit_buffer.chars().count() < 48,
+            FieldId::ShortcutTarget => self.edit_buffer.chars().count() < 260,
             FieldId::AnimSpeed | FieldId::LyricsTransSpeed => {
                 (ch.is_ascii_digit() || ch == '.') && self.edit_buffer.len() < 6
             }
@@ -2707,6 +3227,13 @@ impl UiState {
         };
         if allowed {
             self.edit_buffer.push(ch);
+            if let Some(ref mut d) = self.shortcut_draft {
+                match field {
+                    FieldId::ShortcutName => d.name = self.edit_buffer.clone(),
+                    FieldId::ShortcutTarget => d.target = self.edit_buffer.clone(),
+                    _ => {}
+                }
+            }
             self.dirty = true;
         }
         effects
@@ -2754,11 +3281,51 @@ impl UiState {
                         level: lvl,
                         muted: next_muted,
                     };
+                    if let Some(def) = self.audio_devices.iter_mut().find(|d| d.is_default) {
+                        def.volume = lvl;
+                        def.muted = next_muted;
+                    }
                     effects.push(UiEffect::SetVolume(lvl));
                 }
                 if !self.expanded {
                     self.volume_hud_until =
                         Some(Instant::now() + std::time::Duration::from_millis(1600));
+                }
+            }
+            SliderId::DeviceVolume(idx) => {
+                let lvl = val.round().clamp(0.0, 100.0) as u32;
+                if let Some(dev) = self.audio_devices.get_mut(idx) {
+                    let next_muted = lvl == 0;
+                    if dev.volume != lvl || dev.muted != next_muted || is_release {
+                        dev.volume = lvl;
+                        dev.muted = next_muted;
+                        let dev_id = dev.id.clone();
+                        if dev.is_default {
+                            self.volume = VolumeState {
+                                level: lvl,
+                                muted: next_muted,
+                            };
+                        }
+                        effects.push(UiEffect::SetDeviceVolume {
+                            device_id: dev_id,
+                            level: lvl,
+                        });
+                    }
+                }
+            }
+            SliderId::AppVolume(idx) => {
+                let lvl = val.round().clamp(0.0, 100.0) as u32;
+                if let Some(app) = self.app_sessions.get_mut(idx) {
+                    let next_muted = lvl == 0;
+                    if app.volume != lvl || app.muted != next_muted || is_release {
+                        app.volume = lvl;
+                        app.muted = next_muted;
+                        let key = app.key.clone();
+                        effects.push(UiEffect::SetAppVolume {
+                            app_key: key,
+                            level: lvl,
+                        });
+                    }
                 }
             }
             SliderId::AnimSpeed => {
@@ -2839,6 +3406,16 @@ impl UiState {
                 .clamp(2, 15)
                 .to_string(),
             FieldId::IslandScale => format!("{}", (self.config.scale * 100.0).round() as u32),
+            FieldId::ShortcutName => self
+                .shortcut_draft
+                .as_ref()
+                .map(|d| d.name.clone())
+                .unwrap_or_default(),
+            FieldId::ShortcutTarget => self
+                .shortcut_draft
+                .as_ref()
+                .map(|d| d.target.clone())
+                .unwrap_or_default(),
         }
     }
 
@@ -2850,6 +3427,18 @@ impl UiState {
         let mut changed = true;
 
         match field {
+            FieldId::ShortcutName => {
+                if let Some(ref mut d) = self.shortcut_draft {
+                    d.name = raw;
+                }
+                changed = false;
+            }
+            FieldId::ShortcutTarget => {
+                if let Some(ref mut d) = self.shortcut_draft {
+                    d.target = raw;
+                }
+                changed = false;
+            }
             FieldId::TargetFps => {
                 if let Ok(v) = raw.parse::<u32>() {
                     self.config.target_fps = if v == 0 { 0 } else { v.clamp(30, 500) };
@@ -4571,8 +5160,8 @@ impl UiState {
             action: WidgetAction::ToggleMute,
         });
 
-        let track_x = cx + 52.0;
-        let track_w = (cw - 110.0).max(40.0);
+        let track_x = cx + 50.0;
+        let track_w = (cw - 108.0).max(40.0);
         let track_rect = RectF {
             x: track_x,
             y: mid_y - 10.0,
@@ -4584,7 +5173,7 @@ impl UiState {
         } else {
             self.volume.level as f32 / 100.0
         };
-        draw_slider(r, track_rect, pct, accent);
+        draw_macos_control_slider(r, track_rect, pct, self.volume.muted || self.volume.level == 0);
         self.widgets.push(HitItem {
             rect: track_rect,
             action: WidgetAction::DragSlider {
@@ -4908,6 +5497,44 @@ impl UiState {
                     crisp,
                 );
             }
+            SystemHudKind::ShortcutTriggered(label) => {
+                r.fill_circle(icon_x, mid_y, 11.0, accent.with_alpha(0.24));
+                r.draw_rounded_rect(
+                    icon_x - 11.0,
+                    mid_y - 11.0,
+                    22.0,
+                    22.0,
+                    11.0,
+                    1.0,
+                    accent.with_alpha(0.75),
+                );
+                r.draw_text(
+                    "⌘",
+                    icon_x - 11.0,
+                    mid_y - 11.0,
+                    22.0,
+                    22.0,
+                    family,
+                    11.5 * fscale,
+                    700,
+                    accent,
+                    TextAlign::Center,
+                    crisp,
+                );
+                r.draw_text(
+                    label,
+                    cx + 42.0,
+                    cy,
+                    (cw - 56.0).max(80.0),
+                    ch,
+                    family,
+                    12.0 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.97),
+                    TextAlign::Left,
+                    crisp,
+                );
+            }
         }
     }
 
@@ -5150,6 +5777,7 @@ impl UiState {
         });
 
         let out_hov = out_rect.contains(self.mouse_x, self.mouse_y);
+        let audio_active = self.expanded_panel == ExpandedPanel::Audio || self.audio_picker_open;
         let active_is_hp = self
             .audio_devices
             .iter()
@@ -5161,14 +5789,14 @@ impl UiState {
             out_rect.y + 13.5,
             13.5,
             out_hov,
-            self.audio_picker_open,
+            audio_active,
             false,
             accent,
         );
-        let out_icon_col = if self.audio_picker_open {
-            accent
+        let out_icon_col = if audio_active {
+            Rgba::new(1.0, 1.0, 1.0, 0.98)
         } else {
-            Rgba::new(1.0, 1.0, 1.0, 0.94)
+            Rgba::new(1.0, 1.0, 1.0, 0.90)
         };
         if active_is_hp {
             draw_headphone_icon(r, out_rect.x + 13.5, out_rect.y + 13.5, out_icon_col);
@@ -5194,7 +5822,7 @@ impl UiState {
             r,
             gear_rect.x + 13.5,
             gear_rect.y + 13.5,
-            Rgba::new(1.0, 1.0, 1.0, 0.94),
+            Rgba::new(1.0, 1.0, 1.0, 0.92),
         );
         self.widgets.push(HitItem {
             rect: gear_rect,
@@ -5208,44 +5836,44 @@ impl UiState {
         } else {
             (1.0 - panel_ease) * 8.0 * self.panel_dir
         };
-        let nav_strip_h = 26.0 * s;
+        let nav_strip_h = 28.0 * s;
 
-        // Vertical 6-dot page rail + bottom Liquid Glass Quick-Nav Pill Strip (1-click access to all panels!)
+        // Vertical page dot rail + bottom macOS Segmented Navigation Dock Strip (1-click access to all 8 panels!)
         let ime_on = self.config.ime_enabled && self.config.ime_vietnamese;
         let mouse_x = self.mouse_x;
         let mouse_y = self.mouse_y;
         let draw_page_dots = |r: &mut NativeRenderer,
                               widgets: &mut Vec<HitItem>,
                               active_panel: ExpandedPanel| {
-            // 1. Right-edge vertical dot rail
-            let dot_x = cx + cw - 9.5 * s;
+            // 1. Right-edge subtle vertical dot rail
+            let dot_x = cx + cw - 9.0 * s;
             let panels = ExpandedPanel::ALL;
-            let spacing = 11.0;
+            let spacing = 9.5;
             let total_h = (panels.len() as f32 - 1.0) * spacing;
             let start_y = cy + (ch - nav_strip_h - total_h) * 0.5;
             for (i, panel) in panels.iter().enumerate() {
                 let dy = start_y + i as f32 * spacing;
                 let is_cur = *panel == active_panel;
                 if is_cur {
-                    r.fill_rounded_rect(dot_x - 1.9, dy - 5.0, 3.8, 10.0, 1.9, accent);
+                    r.fill_rounded_rect(dot_x - 1.6, dy - 4.5, 3.2, 9.0, 1.6, accent);
                 } else {
-                    r.fill_circle(dot_x, dy, 2.0, Rgba::new(1.0, 1.0, 1.0, 0.32));
+                    r.fill_circle(dot_x, dy, 1.7, Rgba::new(1.0, 1.0, 1.0, 0.28));
                 }
                 widgets.push(HitItem {
                     rect: RectF {
-                        x: dot_x - 6.5,
-                        y: dy - 5.5,
-                        w: 13.0,
-                        h: 11.0,
+                        x: dot_x - 6.0,
+                        y: dy - 4.75,
+                        w: 12.0,
+                        h: 9.5,
                     },
                     action: WidgetAction::SelectExpandedPanel(*panel),
                 });
             }
 
-            // 2. Bottom Quick-Nav Liquid Glass Dock Strip
+            // 2. Bottom macOS Recessed Segmented Navigation Bar
             let bar_x = cx + pad_x;
-            let bar_w = (cw - pad_x - pad_r).max(180.0);
-            let bar_h = 21.0 * s;
+            let bar_w = (cw - pad_x - pad_r).max(200.0);
+            let bar_h = 22.0 * s;
             let bar_y = cy + ch - bar_h - 6.0 * s;
             r.fill_rounded_rect(
                 bar_x,
@@ -5253,7 +5881,7 @@ impl UiState {
                 bar_w,
                 bar_h,
                 bar_h * 0.5,
-                Rgba::new(1.0, 1.0, 1.0, 0.07),
+                Rgba::new(0.0, 0.0, 0.0, 0.28),
             );
             r.draw_rounded_rect(
                 bar_x,
@@ -5261,11 +5889,13 @@ impl UiState {
                 bar_w,
                 bar_h,
                 bar_h * 0.5,
-                0.75,
-                Rgba::new(1.0, 1.0, 1.0, 0.14),
+                0.7,
+                Rgba::new(1.0, 1.0, 1.0, 0.10),
             );
-            let nav_items: [(ExpandedPanel, &str); 6] = [
+            let nav_items: [(ExpandedPanel, &str); 8] = [
                 (ExpandedPanel::Media, tr.nav_media),
+                (ExpandedPanel::Audio, tr.nav_audio),
+                (ExpandedPanel::Shortcuts, tr.nav_shortcuts),
                 (ExpandedPanel::Display, tr.nav_display),
                 (ExpandedPanel::Ime, tr.nav_ime),
                 (ExpandedPanel::Focus, tr.nav_focus),
@@ -5282,55 +5912,58 @@ impl UiState {
                 };
                 let is_cur = *panel == active_panel;
                 let hov = nr.contains(mouse_x, mouse_y);
-                if is_cur || hov {
+                if is_cur {
+                    // Authentic macOS elevated frosted active segment
                     r.fill_rounded_rect(
                         nr.x,
                         nr.y,
                         nr.w,
                         nr.h,
                         nr.h * 0.5,
-                        if is_cur {
-                            accent.with_alpha(0.24)
-                        } else {
-                            Rgba::new(1.0, 1.0, 1.0, 0.11)
-                        },
+                        Rgba::new(1.0, 1.0, 1.0, 0.18),
                     );
-                    if is_cur {
-                        r.draw_rounded_rect(
-                            nr.x,
-                            nr.y,
-                            nr.w,
-                            nr.h,
-                            nr.h * 0.5,
-                            0.85,
-                            accent.with_alpha(0.55),
-                        );
-                    }
+                    r.draw_rounded_rect(
+                        nr.x,
+                        nr.y,
+                        nr.w,
+                        nr.h,
+                        nr.h * 0.5,
+                        0.75,
+                        Rgba::new(1.0, 1.0, 1.0, 0.24),
+                    );
+                } else if hov {
+                    r.fill_rounded_rect(
+                        nr.x,
+                        nr.y,
+                        nr.w,
+                        nr.h,
+                        nr.h * 0.5,
+                        Rgba::new(1.0, 1.0, 1.0, 0.08),
+                    );
                 }
-                // Live emerald dot on VI/EN tab when Vietnamese IME is actively engaged
                 if *panel == ExpandedPanel::Ime && ime_on {
                     r.fill_circle(
-                        nr.x + 7.5 * s,
+                        nr.x + 6.0 * s,
                         nr.y + nr.h * 0.5,
-                        2.5 * s,
-                        Rgba::u8(52, 211, 153, 0.96),
+                        2.2 * s,
+                        Rgba::u8(48, 209, 88, 0.96),
                     );
                 }
                 r.draw_text(
                     lbl,
-                    nr.x + if *panel == ExpandedPanel::Ime && ime_on { 5.0 * s } else { 0.0 },
+                    nr.x + if *panel == ExpandedPanel::Ime && ime_on { 4.5 * s } else { 0.0 },
                     nr.y,
-                    nr.w - if *panel == ExpandedPanel::Ime && ime_on { 5.0 * s } else { 0.0 },
+                    nr.w - if *panel == ExpandedPanel::Ime && ime_on { 4.5 * s } else { 0.0 },
                     nr.h,
                     family,
-                    9.8 * fscale * s,
-                    if is_cur { 700 } else { 600 },
+                    9.1 * fscale * s,
+                    if is_cur { 600 } else { 500 },
                     if is_cur {
                         Rgba::new(1.0, 1.0, 1.0, 0.98)
                     } else if hov {
-                        Rgba::new(1.0, 1.0, 1.0, 0.90)
+                        Rgba::new(1.0, 1.0, 1.0, 0.88)
                     } else {
-                        Rgba::new(1.0, 1.0, 1.0, 0.64)
+                        Rgba::new(1.0, 1.0, 1.0, 0.60)
                     },
                     TextAlign::Center,
                     crisp,
@@ -5341,6 +5974,957 @@ impl UiState {
                 });
             }
         };
+
+        // -------------------------------------------------------------------
+        // PANEL: macOS CONTROL CENTER SOUND MIXER (Per-Device & Per-App Audio)
+        // -------------------------------------------------------------------
+        if self.expanded_panel == ExpandedPanel::Audio {
+            let hdr_txt = tr.audio_mixer_title;
+            r.draw_text(
+                hdr_txt,
+                art_x,
+                art_y,
+                160.0,
+                22.0,
+                family,
+                13.5 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.96),
+                TextAlign::Left,
+                crisp,
+            );
+
+            // Compact macOS Refresh pill
+            let ref_w = (r.measure_text_width(tr.display_refresh_btn, family, 9.6 * fscale, 600)
+                + 16.0)
+                .clamp(50.0, 84.0);
+            let ref_r = RectF {
+                x: art_x + (r.measure_text_width(hdr_txt, family, 13.5 * fscale, 700) + 12.0).max(76.0),
+                y: art_y + 1.0,
+                w: ref_w,
+                h: 20.0,
+            };
+            r.draw_glass_pill_btn(
+                ref_r.x,
+                ref_r.y,
+                ref_r.w,
+                ref_r.h,
+                10.0,
+                ref_r.contains(self.mouse_x, self.mouse_y),
+                false,
+                accent,
+            );
+            r.draw_text(
+                tr.display_refresh_btn,
+                ref_r.x,
+                ref_r.y,
+                ref_r.w,
+                ref_r.h,
+                family,
+                9.5 * fscale,
+                600,
+                Rgba::new(1.0, 1.0, 1.0, 0.84),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: ref_r,
+                action: WidgetAction::RefreshAudioAll,
+            });
+
+            let panel_x = cx + pad_x;
+            let panel_y = cy + 44.0 * s + slide_dy;
+            let panel_w = (cw - pad_x - pad_r).max(180.0);
+            let panel_h = (ch - 44.0 * s - nav_strip_h - 8.0 * s).max(140.0);
+            r.draw_liquid_glass_panel(
+                panel_x,
+                panel_y,
+                panel_w,
+                panel_h,
+                15.0 * s,
+                neutral_glass,
+                self.config.specular_intensity,
+            );
+
+            let inner_x = panel_x + 10.0;
+            let inner_w = (panel_w - 20.0).max(120.0);
+            let seg_y = panel_y + 9.0;
+            let seg_h = 25.0;
+
+            // macOS NSSegmentedControl: [Thiết bị / Devices | Ứng dụng / Applications]
+            r.fill_rounded_rect(inner_x, seg_y, inner_w, seg_h, 8.0, Rgba::new(0.0, 0.0, 0.0, 0.30));
+            r.draw_rounded_rect(inner_x, seg_y, inner_w, seg_h, 8.0, 0.7, Rgba::new(1.0, 1.0, 1.0, 0.09));
+            let half_w = (inner_w - 4.0) * 0.5;
+            let slide_a = self.audio_tab_anim.clamp(0.0, 1.0);
+            r.fill_rounded_rect(
+                inner_x + 2.0 + slide_a * half_w,
+                seg_y + 2.0,
+                half_w,
+                seg_h - 4.0,
+                6.5,
+                Rgba::new(1.0, 1.0, 1.0, 0.18),
+            );
+            r.draw_rounded_rect(
+                inner_x + 2.0 + slide_a * half_w,
+                seg_y + 2.0,
+                half_w,
+                seg_h - 4.0,
+                6.5,
+                0.7,
+                Rgba::new(1.0, 1.0, 1.0, 0.22),
+            );
+
+            let dev_lbl = format!("{} ({})", tr.audio_tab_devices, self.audio_devices.len());
+            let app_lbl = format!("{} ({})", tr.audio_tab_apps, self.app_sessions.len());
+            let tabs = [
+                (AudioMixerTab::Devices, dev_lbl),
+                (AudioMixerTab::Apps, app_lbl),
+            ];
+            for (i, (tab, lbl)) in tabs.iter().enumerate() {
+                let tr_r = RectF {
+                    x: inner_x + 2.0 + i as f32 * half_w,
+                    y: seg_y + 2.0,
+                    w: half_w,
+                    h: seg_h - 4.0,
+                };
+                let active = self.audio_tab == *tab;
+                r.draw_text(
+                    lbl,
+                    tr_r.x,
+                    tr_r.y,
+                    tr_r.w,
+                    tr_r.h,
+                    family,
+                    10.8 * fscale,
+                    if active { 600 } else { 500 },
+                    Rgba::new(1.0, 1.0, 1.0, if active { 0.98 } else { 0.64 }),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: tr_r,
+                    action: WidgetAction::SetAudioTab(*tab),
+                });
+            }
+
+            let list_y = seg_y + seg_h + 8.0;
+            let list_h = (panel_y + panel_h - list_y - 8.0).max(40.0);
+            let row_h = 52.0;
+            let row_gap = 6.0;
+
+            let item_count = match self.audio_tab {
+                AudioMixerTab::Devices => self.audio_devices.len(),
+                AudioMixerTab::Apps => self.app_sessions.len(),
+            };
+            let total_h = if item_count == 0 {
+                row_h
+            } else {
+                item_count as f32 * (row_h + row_gap) - row_gap
+            };
+            self.audio_max_scroll = (total_h - list_h).max(0.0);
+            self.audio_target_scroll_y = self.audio_target_scroll_y.clamp(0.0, self.audio_max_scroll);
+            self.audio_scroll_y = self.audio_scroll_y.clamp(0.0, self.audio_max_scroll);
+
+            r.push_rect_clip(inner_x - 1.0, list_y, inner_w + 2.0, list_h);
+            let mut ry = list_y - self.audio_scroll_y;
+
+            match self.audio_tab {
+                AudioMixerTab::Devices => {
+                    if self.audio_devices.is_empty() {
+                        r.draw_text(
+                            tr.audio_no_devices,
+                            inner_x,
+                            list_y + list_h * 0.35,
+                            inner_w,
+                            24.0,
+                            family,
+                            11.5 * fscale,
+                            500,
+                            Rgba::new(1.0, 1.0, 1.0, 0.56),
+                            TextAlign::Center,
+                            crisp,
+                        );
+                    } else {
+                        for idx in 0..self.audio_devices.len() {
+                            let row_r = RectF {
+                                x: inner_x,
+                                y: ry,
+                                w: inner_w,
+                                h: row_h,
+                            };
+                            if row_r.y + row_r.h > list_y && row_r.y < list_y + list_h {
+                                let dev = &self.audio_devices[idx];
+                                let is_def = dev.is_default;
+                                let is_hp = dev.is_headphone;
+                                let vol = dev.volume;
+                                let muted = dev.muted;
+                                let dev_id = dev.id.clone();
+                                let dev_name = dev.name.clone();
+
+                                r.fill_rounded_rect(
+                                    row_r.x,
+                                    row_r.y,
+                                    row_r.w,
+                                    row_r.h,
+                                    11.0,
+                                    if is_def {
+                                        Rgba::new(1.0, 1.0, 1.0, 0.11)
+                                    } else {
+                                        Rgba::new(1.0, 1.0, 1.0, 0.055)
+                                    },
+                                );
+                                r.draw_rounded_rect(
+                                    row_r.x,
+                                    row_r.y,
+                                    row_r.w,
+                                    row_r.h,
+                                    11.0,
+                                    0.75,
+                                    if is_def {
+                                        accent.with_alpha(0.52)
+                                    } else {
+                                        Rgba::new(1.0, 1.0, 1.0, 0.10)
+                                    },
+                                );
+
+                                // Row top: Output icon + Device Name + Switch/Active badge
+                                let badge_w = 58.0;
+                                let select_r = RectF {
+                                    x: row_r.x + 6.0,
+                                    y: row_r.y + 4.0,
+                                    w: row_r.w - 12.0,
+                                    h: 22.0,
+                                };
+                                let icon_cx = row_r.x + 17.0;
+                                let icon_cy = row_r.y + 15.0;
+                                let icon_col = if is_def {
+                                    accent
+                                } else {
+                                    Rgba::new(1.0, 1.0, 1.0, 0.72)
+                                };
+                                if is_hp {
+                                    draw_headphone_icon(r, icon_cx, icon_cy, icon_col);
+                                } else {
+                                    draw_speaker_output_icon(r, icon_cx, icon_cy, icon_col);
+                                }
+                                r.draw_text(
+                                    &dev_name,
+                                    row_r.x + 30.0,
+                                    row_r.y + 5.0,
+                                    (row_r.w - 36.0 - badge_w - 8.0).max(60.0),
+                                    20.0,
+                                    family,
+                                    11.2 * fscale,
+                                    if is_def { 600 } else { 500 },
+                                    Rgba::new(1.0, 1.0, 1.0, if is_def { 0.98 } else { 0.84 }),
+                                    TextAlign::Left,
+                                    crisp,
+                                );
+                                let badge_r = RectF {
+                                    x: row_r.x + row_r.w - badge_w - 8.0,
+                                    y: row_r.y + 6.0,
+                                    w: badge_w,
+                                    h: 17.0,
+                                };
+                                r.fill_rounded_rect(
+                                    badge_r.x,
+                                    badge_r.y,
+                                    badge_r.w,
+                                    badge_r.h,
+                                    8.5,
+                                    if is_def {
+                                        accent.with_alpha(0.24)
+                                    } else {
+                                        Rgba::new(1.0, 1.0, 1.0, 0.10)
+                                    },
+                                );
+                                r.draw_text(
+                                    if is_def {
+                                        tr.audio_active_badge
+                                    } else {
+                                        tr.audio_set_default
+                                    },
+                                    badge_r.x,
+                                    badge_r.y,
+                                    badge_r.w,
+                                    badge_r.h,
+                                    family,
+                                    9.2 * fscale,
+                                    600,
+                                    if is_def {
+                                        accent
+                                    } else {
+                                        Rgba::new(1.0, 1.0, 1.0, 0.76)
+                                    },
+                                    TextAlign::Center,
+                                    crisp,
+                                );
+                                self.widgets.push(HitItem {
+                                    rect: select_r,
+                                    action: WidgetAction::SelectAudioDevice(dev_id.clone()),
+                                });
+
+                                // Row bottom: Mute toggle + macOS Control Center capsule slider + %
+                                let mute_r = RectF {
+                                    x: row_r.x + 8.0,
+                                    y: row_r.y + 27.0,
+                                    w: 22.0,
+                                    h: 20.0,
+                                };
+                                let m_hov = mute_r.contains(self.mouse_x, self.mouse_y);
+                                r.fill_rounded_rect(
+                                    mute_r.x,
+                                    mute_r.y,
+                                    mute_r.w,
+                                    mute_r.h,
+                                    10.0,
+                                    if muted {
+                                        Rgba::u8(255, 69, 58, if m_hov { 0.34 } else { 0.22 })
+                                    } else {
+                                        Rgba::new(1.0, 1.0, 1.0, if m_hov { 0.16 } else { 0.08 })
+                                    },
+                                );
+                                draw_volume_icon(
+                                    r,
+                                    mute_r.x + 11.0,
+                                    mute_r.y + 10.0,
+                                    muted || vol == 0,
+                                    if muted {
+                                        Rgba::u8(255, 105, 97, 1.0)
+                                    } else {
+                                        Rgba::new(1.0, 1.0, 1.0, 0.90)
+                                    },
+                                );
+                                self.widgets.push(HitItem {
+                                    rect: mute_r,
+                                    action: WidgetAction::ToggleDeviceMute(dev_id),
+                                });
+
+                                let slider_r = RectF {
+                                    x: mute_r.x + 28.0,
+                                    y: row_r.y + 28.0,
+                                    w: (row_r.w - 82.0).max(80.0),
+                                    h: 18.0,
+                                };
+                                let pct = if muted { 0.0 } else { vol as f32 / 100.0 };
+                                draw_macos_control_slider(r, slider_r, pct, muted);
+                                self.widgets.push(HitItem {
+                                    rect: slider_r,
+                                    action: WidgetAction::DragSlider {
+                                        id: SliderId::DeviceVolume(idx),
+                                        min: 0.0,
+                                        max: 100.0,
+                                    },
+                                });
+
+                                r.draw_text(
+                                    &format!("{vol}%"),
+                                    row_r.x + row_r.w - 42.0,
+                                    row_r.y + 27.0,
+                                    34.0,
+                                    20.0,
+                                    family,
+                                    10.2 * fscale,
+                                    600,
+                                    Rgba::new(1.0, 1.0, 1.0, if muted { 0.42 } else { 0.80 }),
+                                    TextAlign::Right,
+                                    crisp,
+                                );
+                            }
+                            ry += row_h + row_gap;
+                        }
+                    }
+                }
+                AudioMixerTab::Apps => {
+                    if self.app_sessions.is_empty() {
+                        r.draw_text(
+                            tr.audio_no_apps,
+                            inner_x,
+                            list_y + list_h * 0.35,
+                            inner_w,
+                            24.0,
+                            family,
+                            11.5 * fscale,
+                            500,
+                            Rgba::new(1.0, 1.0, 1.0, 0.56),
+                            TextAlign::Center,
+                            crisp,
+                        );
+                    } else {
+                        for idx in 0..self.app_sessions.len() {
+                            let row_r = RectF {
+                                x: inner_x,
+                                y: ry,
+                                w: inner_w,
+                                h: row_h,
+                            };
+                            if row_r.y + row_r.h > list_y && row_r.y < list_y + list_h {
+                                let app = &self.app_sessions[idx];
+                                let app_key = app.key.clone();
+                                let display_name = if app.is_system_sounds {
+                                    tr.audio_system_sounds.to_string()
+                                } else {
+                                    app.name.clone()
+                                };
+                                let vol = app.volume;
+                                let muted = app.muted;
+                                let is_active = app.is_active;
+
+                                r.fill_rounded_rect(
+                                    row_r.x,
+                                    row_r.y,
+                                    row_r.w,
+                                    row_r.h,
+                                    11.0,
+                                    Rgba::new(1.0, 1.0, 1.0, if is_active { 0.09 } else { 0.055 }),
+                                );
+                                r.draw_rounded_rect(
+                                    row_r.x,
+                                    row_r.y,
+                                    row_r.w,
+                                    row_r.h,
+                                    11.0,
+                                    0.7,
+                                    Rgba::new(1.0, 1.0, 1.0, if is_active { 0.16 } else { 0.09 }),
+                                );
+
+                                // App monogram badge + live green dot if currently playing audio
+                                let badge_bg = if app.is_system_sounds {
+                                    Rgba::u8(152, 152, 157, 0.32)
+                                } else {
+                                    accent.with_alpha(0.26)
+                                };
+                                r.fill_rounded_rect(row_r.x + 8.0, row_r.y + 6.0, 18.0, 18.0, 5.0, badge_bg);
+                                let initial = display_name
+                                    .chars()
+                                    .next()
+                                    .map(|c| c.to_uppercase().to_string())
+                                    .unwrap_or_else(|| "A".to_string());
+                                r.draw_text(
+                                    &initial,
+                                    row_r.x + 8.0,
+                                    row_r.y + 6.0,
+                                    18.0,
+                                    18.0,
+                                    family,
+                                    9.8 * fscale,
+                                    700,
+                                    Rgba::new(1.0, 1.0, 1.0, 0.94),
+                                    TextAlign::Center,
+                                    crisp,
+                                );
+                                if is_active {
+                                    r.fill_circle(
+                                        row_r.x + row_r.w - 14.0,
+                                        row_r.y + 15.0,
+                                        3.0,
+                                        Rgba::u8(48, 209, 88, 0.98),
+                                    );
+                                }
+                                r.draw_text(
+                                    &display_name,
+                                    row_r.x + 32.0,
+                                    row_r.y + 5.0,
+                                    (row_r.w - 58.0).max(80.0),
+                                    20.0,
+                                    family,
+                                    11.2 * fscale,
+                                    600,
+                                    Rgba::new(1.0, 1.0, 1.0, 0.95),
+                                    TextAlign::Left,
+                                    crisp,
+                                );
+
+                                // Mute toggle + macOS Control Center capsule slider + %
+                                let mute_r = RectF {
+                                    x: row_r.x + 8.0,
+                                    y: row_r.y + 27.0,
+                                    w: 22.0,
+                                    h: 20.0,
+                                };
+                                let m_hov = mute_r.contains(self.mouse_x, self.mouse_y);
+                                r.fill_rounded_rect(
+                                    mute_r.x,
+                                    mute_r.y,
+                                    mute_r.w,
+                                    mute_r.h,
+                                    10.0,
+                                    if muted {
+                                        Rgba::u8(255, 69, 58, if m_hov { 0.34 } else { 0.22 })
+                                    } else {
+                                        Rgba::new(1.0, 1.0, 1.0, if m_hov { 0.16 } else { 0.08 })
+                                    },
+                                );
+                                draw_volume_icon(
+                                    r,
+                                    mute_r.x + 11.0,
+                                    mute_r.y + 10.0,
+                                    muted || vol == 0,
+                                    if muted {
+                                        Rgba::u8(255, 105, 97, 1.0)
+                                    } else {
+                                        Rgba::new(1.0, 1.0, 1.0, 0.90)
+                                    },
+                                );
+                                self.widgets.push(HitItem {
+                                    rect: mute_r,
+                                    action: WidgetAction::ToggleAppMute(app_key),
+                                });
+
+                                let slider_r = RectF {
+                                    x: mute_r.x + 28.0,
+                                    y: row_r.y + 28.0,
+                                    w: (row_r.w - 82.0).max(80.0),
+                                    h: 18.0,
+                                };
+                                let pct = if muted { 0.0 } else { vol as f32 / 100.0 };
+                                draw_macos_control_slider(r, slider_r, pct, muted);
+                                self.widgets.push(HitItem {
+                                    rect: slider_r,
+                                    action: WidgetAction::DragSlider {
+                                        id: SliderId::AppVolume(idx),
+                                        min: 0.0,
+                                        max: 100.0,
+                                    },
+                                });
+
+                                r.draw_text(
+                                    &format!("{vol}%"),
+                                    row_r.x + row_r.w - 42.0,
+                                    row_r.y + 27.0,
+                                    34.0,
+                                    20.0,
+                                    family,
+                                    10.2 * fscale,
+                                    600,
+                                    Rgba::new(1.0, 1.0, 1.0, if muted { 0.42 } else { 0.80 }),
+                                    TextAlign::Right,
+                                    crisp,
+                                );
+                            }
+                            ry += row_h + row_gap;
+                        }
+                    }
+                }
+            }
+            if self.audio_max_scroll > 2.0 {
+                let ratio = (list_h / total_h.max(1.0)).clamp(0.16, 0.85);
+                let thumb_h = (list_h * ratio).max(20.0);
+                let prog = (self.audio_scroll_y / self.audio_max_scroll).clamp(0.0, 1.0);
+                r.fill_rounded_rect(
+                    inner_x + inner_w - 3.0,
+                    list_y + (list_h - thumb_h) * prog,
+                    2.6,
+                    thumb_h,
+                    1.3,
+                    Rgba::new(1.0, 1.0, 1.0, 0.30),
+                );
+            }
+            r.pop_rect_clip();
+            draw_page_dots(r, &mut self.widgets, ExpandedPanel::Audio);
+            return;
+        }
+
+        // -------------------------------------------------------------------
+        // PANEL: macOS CUSTOM SHORTCUTS & GLOBAL HOTKEYS
+        // -------------------------------------------------------------------
+        if self.expanded_panel == ExpandedPanel::Shortcuts {
+            let hdr_txt = tr.shortcuts_title;
+            r.draw_text(
+                hdr_txt,
+                art_x,
+                art_y,
+                180.0,
+                22.0,
+                family,
+                13.5 * fscale,
+                700,
+                Rgba::new(1.0, 1.0, 1.0, 0.96),
+                TextAlign::Left,
+                crisp,
+            );
+
+            if self.shortcut_draft.is_none() {
+                let add_w = (r.measure_text_width(tr.shortcuts_add, family, 10.0 * fscale, 600)
+                    + 18.0)
+                    .clamp(68.0, 110.0);
+                let add_r = RectF {
+                    x: art_x
+                        + (r.measure_text_width(hdr_txt, family, 13.5 * fscale, 700) + 12.0)
+                            .max(96.0),
+                    y: art_y + 1.0,
+                    w: add_w,
+                    h: 21.0,
+                };
+                let add_hov = add_r.contains(self.mouse_x, self.mouse_y);
+                r.fill_rounded_rect(
+                    add_r.x,
+                    add_r.y,
+                    add_r.w,
+                    add_r.h,
+                    10.5,
+                    accent.with_alpha(if add_hov { 0.95 } else { 0.82 }),
+                );
+                r.draw_text(
+                    tr.shortcuts_add,
+                    add_r.x,
+                    add_r.y,
+                    add_r.w,
+                    add_r.h,
+                    family,
+                    10.0 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.99),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: add_r,
+                    action: WidgetAction::OpenShortcutNew,
+                });
+            }
+
+            let panel_x = cx + pad_x;
+            let panel_y = cy + 44.0 * s + slide_dy;
+            let panel_w = (cw - pad_x - pad_r).max(180.0);
+            let panel_h = (ch - 44.0 * s - nav_strip_h - 8.0 * s).max(140.0);
+            r.draw_liquid_glass_panel(
+                panel_x,
+                panel_y,
+                panel_w,
+                panel_h,
+                15.0 * s,
+                neutral_glass,
+                self.config.specular_intensity,
+            );
+
+            let inner_x = panel_x + 10.0;
+            let inner_w = (panel_w - 20.0).max(120.0);
+
+            if self.shortcut_draft.is_some() {
+                self.render_shortcut_editor(
+                    r,
+                    inner_x,
+                    panel_y + 8.0,
+                    inner_w,
+                    panel_h - 16.0,
+                    accent,
+                    family,
+                    fscale,
+                    crisp,
+                );
+            } else {
+                let list_y = panel_y + 9.0;
+                let list_h = (panel_h - 18.0).max(40.0);
+                if self.config.shortcuts.is_empty() {
+                    r.draw_text(
+                        tr.shortcuts_empty,
+                        inner_x + 12.0,
+                        list_y + list_h * 0.36,
+                        (inner_w - 24.0).max(80.0),
+                        34.0,
+                        family,
+                        11.2 * fscale,
+                        500,
+                        Rgba::new(1.0, 1.0, 1.0, 0.62),
+                        TextAlign::Center,
+                        crisp,
+                    );
+                } else {
+                    let cols = 2usize;
+                    let gap_x = 7.0;
+                    let gap_y = 7.0;
+                    let card_w = (inner_w - gap_x) * 0.5;
+                    let card_h = 54.0;
+                    let rows = self.config.shortcuts.len().div_ceil(cols);
+                    let total_h = rows as f32 * (card_h + gap_y) - gap_y;
+                    self.shortcuts_max_scroll = (total_h - list_h).max(0.0);
+                    self.shortcuts_target_scroll_y = self
+                        .shortcuts_target_scroll_y
+                        .clamp(0.0, self.shortcuts_max_scroll);
+                    self.shortcuts_scroll_y =
+                        self.shortcuts_scroll_y.clamp(0.0, self.shortcuts_max_scroll);
+
+                    r.push_rect_clip(inner_x - 1.0, list_y, inner_w + 2.0, list_h);
+                    let shortcuts_snapshot = self.config.shortcuts.clone();
+                    for (i, sc) in shortcuts_snapshot.iter().enumerate() {
+                        let col = i % cols;
+                        let row = i / cols;
+                        let sx = inner_x + col as f32 * (card_w + gap_x);
+                        let sy = list_y - self.shortcuts_scroll_y + row as f32 * (card_h + gap_y);
+                        let card_r = RectF {
+                            x: sx,
+                            y: sy,
+                            w: card_w,
+                            h: card_h,
+                        };
+                        if card_r.y + card_r.h <= list_y || card_r.y >= list_y + list_h {
+                            continue;
+                        }
+                        let hov = card_r.contains(self.mouse_x, self.mouse_y);
+                        let conflict = self.hotkey_conflicts.contains(&sc.id);
+                        let kind_col = match sc.action {
+                            ShortcutAction::OpenUrl { .. } => Rgba::u8(10, 132, 255, 1.0),
+                            ShortcutAction::LaunchApp { .. } => Rgba::u8(191, 90, 242, 1.0),
+                            ShortcutAction::SwitchDisplay { .. } => Rgba::u8(48, 209, 88, 1.0),
+                            ShortcutAction::SwitchAudioDevice { .. } => Rgba::u8(255, 159, 10, 1.0),
+                            ShortcutAction::ToggleMute => Rgba::u8(255, 69, 58, 1.0),
+                            ShortcutAction::ToggleIsland => Rgba::u8(100, 210, 255, 1.0),
+                        };
+                        let kind_glyph = match sc.action {
+                            ShortcutAction::OpenUrl { .. } => "W",
+                            ShortcutAction::LaunchApp { .. } => "A",
+                            ShortcutAction::SwitchDisplay { .. } => "D",
+                            ShortcutAction::SwitchAudioDevice { .. } => "S",
+                            ShortcutAction::ToggleMute => "M",
+                            ShortcutAction::ToggleIsland => "I",
+                        };
+
+                        r.fill_rounded_rect(
+                            card_r.x,
+                            card_r.y,
+                            card_r.w,
+                            card_r.h,
+                            11.0,
+                            Rgba::new(1.0, 1.0, 1.0, if hov { 0.12 } else { 0.065 }),
+                        );
+                        r.draw_rounded_rect(
+                            card_r.x,
+                            card_r.y,
+                            card_r.w,
+                            card_r.h,
+                            11.0,
+                            0.75,
+                            if conflict {
+                                Rgba::u8(255, 159, 10, 0.70)
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, if hov { 0.24 } else { 0.10 })
+                            },
+                        );
+
+                        // Action icon square
+                        r.fill_rounded_rect(
+                            card_r.x + 8.0,
+                            card_r.y + 8.0,
+                            20.0,
+                            20.0,
+                            6.0,
+                            kind_col.with_alpha(0.24),
+                        );
+                        r.draw_text(
+                            kind_glyph,
+                            card_r.x + 8.0,
+                            card_r.y + 8.0,
+                            20.0,
+                            20.0,
+                            family,
+                            9.6 * fscale,
+                            700,
+                            kind_col,
+                            TextAlign::Center,
+                            crisp,
+                        );
+
+                        // Shortcut Name
+                        r.draw_text(
+                            &sc.name,
+                            card_r.x + 33.0,
+                            card_r.y + 7.0,
+                            (card_r.w - 76.0).max(40.0),
+                            18.0,
+                            family,
+                            11.2 * fscale,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, if sc.enabled { 0.96 } else { 0.48 }),
+                            TextAlign::Left,
+                            crisp,
+                        );
+
+                        // Subtle Edit + Delete icon pills on top-right
+                        let edit_r = RectF {
+                            x: card_r.x + card_r.w - 40.0,
+                            y: card_r.y + 7.0,
+                            w: 16.0,
+                            h: 16.0,
+                        };
+                        let del_r = RectF {
+                            x: card_r.x + card_r.w - 21.0,
+                            y: card_r.y + 7.0,
+                            w: 16.0,
+                            h: 16.0,
+                        };
+                        let e_hov = edit_r.contains(self.mouse_x, self.mouse_y);
+                        let d_hov = del_r.contains(self.mouse_x, self.mouse_y);
+                        r.fill_rounded_rect(
+                            edit_r.x,
+                            edit_r.y,
+                            edit_r.w,
+                            edit_r.h,
+                            5.0,
+                            Rgba::new(1.0, 1.0, 1.0, if e_hov { 0.22 } else { 0.08 }),
+                        );
+                        r.draw_text(
+                            "\u{270E}",
+                            edit_r.x,
+                            edit_r.y,
+                            edit_r.w,
+                            edit_r.h,
+                            family,
+                            9.0 * fscale,
+                            600,
+                            Rgba::new(1.0, 1.0, 1.0, if e_hov { 0.96 } else { 0.68 }),
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        r.fill_rounded_rect(
+                            del_r.x,
+                            del_r.y,
+                            del_r.w,
+                            del_r.h,
+                            5.0,
+                            Rgba::u8(255, 69, 58, if d_hov { 0.34 } else { 0.12 }),
+                        );
+                        r.draw_text(
+                            "\u{00D7}",
+                            del_r.x,
+                            del_r.y,
+                            del_r.w,
+                            del_r.h,
+                            family,
+                            10.5 * fscale,
+                            700,
+                            Rgba::u8(255, 130, 124, if d_hov { 1.0 } else { 0.80 }),
+                            TextAlign::Center,
+                            crisp,
+                        );
+
+                        // Bottom row: Target summary + macOS Keycap badge
+                        let sub_txt = match &sc.action {
+                            ShortcutAction::OpenUrl { url } => url
+                                .trim_start_matches("https://")
+                                .trim_start_matches("http://")
+                                .trim_start_matches("www.")
+                                .to_string(),
+                            ShortcutAction::LaunchApp { path } => {
+                                path.rsplit(['\\', '/']).next().unwrap_or(path).to_string()
+                            }
+                            ShortcutAction::SwitchDisplay {
+                                width,
+                                height,
+                                scaling,
+                                ..
+                            } => {
+                                if *width == 0 || *height == 0 {
+                                    tr.shortcuts_display_native.to_string()
+                                } else {
+                                    let sc_lbl = match scaling.as_str() {
+                                        "stretch" => tr.display_scaling_stretch,
+                                        "center" => tr.display_scaling_center,
+                                        _ => tr.display_scaling_default,
+                                    };
+                                    format!(
+                                        "{}×{} · {}",
+                                        width,
+                                        height,
+                                        sc_lbl
+                                    )
+                                }
+                            }
+                            ShortcutAction::SwitchAudioDevice { .. } => {
+                                tr.shortcuts_audio_cycle.to_string()
+                            }
+                            ShortcutAction::ToggleMute => tr.shortcuts_kind_mute.to_string(),
+                            ShortcutAction::ToggleIsland => tr.shortcuts_kind_island.to_string(),
+                        };
+
+                        let hk_txt = if conflict {
+                            tr.shortcuts_conflict.to_string()
+                        } else if sc.hotkey.trim().is_empty() {
+                            tr.shortcuts_run.to_string()
+                        } else {
+                            sc.hotkey.clone()
+                        };
+                        let hk_w = (r.measure_text_width(&hk_txt, family, 8.8 * fscale, 600) + 12.0)
+                            .clamp(38.0, 86.0);
+                        r.draw_text(
+                            &sub_txt,
+                            card_r.x + 8.0,
+                            card_r.y + 32.0,
+                            (card_r.w - hk_w - 20.0).max(40.0),
+                            16.0,
+                            family,
+                            9.4 * fscale,
+                            500,
+                            Rgba::new(1.0, 1.0, 1.0, 0.56),
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        let hk_x = card_r.x + card_r.w - hk_w - 7.0;
+                        let hk_y = card_r.y + 31.0;
+                        r.fill_rounded_rect(
+                            hk_x,
+                            hk_y,
+                            hk_w,
+                            17.0,
+                            5.0,
+                            if conflict {
+                                Rgba::u8(255, 159, 10, 0.24)
+                            } else {
+                                Rgba::new(0.0, 0.0, 0.0, 0.32)
+                            },
+                        );
+                        r.draw_rounded_rect(
+                            hk_x,
+                            hk_y,
+                            hk_w,
+                            17.0,
+                            5.0,
+                            0.7,
+                            if conflict {
+                                Rgba::u8(255, 159, 10, 0.65)
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.16)
+                            },
+                        );
+                        r.draw_text(
+                            &hk_txt,
+                            hk_x,
+                            hk_y,
+                            hk_w,
+                            17.0,
+                            family,
+                            8.8 * fscale,
+                            600,
+                            if conflict {
+                                Rgba::u8(255, 214, 10, 1.0)
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.88)
+                            },
+                            TextAlign::Center,
+                            crisp,
+                        );
+
+                        // Hit order: card runs shortcut; edit & delete pushed after so they take priority!
+                        self.widgets.push(HitItem {
+                            rect: card_r,
+                            action: WidgetAction::RunShortcut(sc.id.clone()),
+                        });
+                        self.widgets.push(HitItem {
+                            rect: edit_r,
+                            action: WidgetAction::OpenShortcutEdit(sc.id.clone()),
+                        });
+                        self.widgets.push(HitItem {
+                            rect: del_r,
+                            action: WidgetAction::DeleteShortcut(sc.id.clone()),
+                        });
+                    }
+                    r.pop_rect_clip();
+                }
+            }
+
+            draw_page_dots(r, &mut self.widgets, ExpandedPanel::Shortcuts);
+            return;
+        }
 
         // -------------------------------------------------------------------
         // PANEL: PER-MONITOR GAMING DISPLAY SWITCHER (Resolution / Aspect / Hz)
@@ -5833,7 +7417,7 @@ impl UiState {
                     let tag = if preset.width == mon_clone.native.width
                         && preset.height == mon_clone.native.height
                     {
-                        format!("{}Hz · Native", preset.hz)
+                        format!("{}Hz · {}", preset.hz, tr.display_native_tag)
                     } else {
                         let sc_eff = if cur_scaling == DisplayScaling::Default {
                             preset.scaling
@@ -7821,7 +9405,7 @@ impl UiState {
         let vol_track = RectF {
             x: vol_btn.x + 34.0,
             y: ctrl_y - 10.0,
-            w: 100.0,
+            w: 102.0,
             h: 20.0,
         };
         let vol_pct = if self.volume.muted {
@@ -7829,7 +9413,12 @@ impl UiState {
         } else {
             self.volume.level as f32 / 100.0
         };
-        draw_slider(r, vol_track, vol_pct, accent);
+        draw_macos_control_slider(
+            r,
+            vol_track,
+            vol_pct,
+            self.volume.muted || self.volume.level == 0,
+        );
         self.widgets.push(HitItem {
             rect: vol_track,
             action: WidgetAction::DragSlider {
@@ -7971,6 +9560,715 @@ impl UiState {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn render_shortcut_editor(
+        &mut self,
+        r: &mut NativeRenderer,
+        x: f32,
+        y: f32,
+        w: f32,
+        _avail_h: f32,
+        accent: Rgba,
+        family: &str,
+        fscale: f32,
+        crisp: bool,
+    ) -> f32 {
+        let Some(draft) = self.shortcut_draft.clone() else {
+            return y;
+        };
+        let lang = Lang::from_code(&self.config.language);
+        let tr = i18n::tr(lang);
+        let mut cy = y;
+
+        // Row 1: macOS Segmented Action Kind Selector
+        let seg_h = 26.0;
+        r.fill_rounded_rect(x, cy, w, seg_h, 8.0, Rgba::new(0.0, 0.0, 0.0, 0.30));
+        r.draw_rounded_rect(x, cy, w, seg_h, 8.0, 0.75, Rgba::new(1.0, 1.0, 1.0, 0.12));
+        let kinds = [
+            ("url", tr.shortcuts_kind_url),
+            ("app", tr.shortcuts_kind_app),
+            ("display", tr.shortcuts_kind_display),
+            ("audio", tr.shortcuts_kind_audio),
+            ("mute", tr.shortcuts_kind_mute),
+        ];
+        let kw = (w - 4.0) / kinds.len() as f32;
+        for (i, (code, lbl)) in kinds.iter().enumerate() {
+            let kr = RectF {
+                x: x + 2.0 + i as f32 * kw,
+                y: cy + 2.0,
+                w: kw,
+                h: seg_h - 4.0,
+            };
+            let active = draft.kind == *code;
+            let hov = kr.contains(self.mouse_x, self.mouse_y);
+            if active {
+                r.fill_rounded_rect(
+                    kr.x,
+                    kr.y,
+                    kr.w,
+                    kr.h,
+                    6.5,
+                    Rgba::new(1.0, 1.0, 1.0, 0.22),
+                );
+                r.draw_rounded_rect(
+                    kr.x,
+                    kr.y,
+                    kr.w,
+                    kr.h,
+                    6.5,
+                    0.75,
+                    Rgba::new(1.0, 1.0, 1.0, 0.28),
+                );
+            } else if hov {
+                r.fill_rounded_rect(
+                    kr.x,
+                    kr.y,
+                    kr.w,
+                    kr.h,
+                    6.5,
+                    Rgba::new(1.0, 1.0, 1.0, 0.09),
+                );
+            }
+            r.draw_text(
+                lbl,
+                kr.x,
+                kr.y,
+                kr.w,
+                kr.h,
+                family,
+                10.4 * fscale,
+                if active { 600 } else { 500 },
+                Rgba::new(1.0, 1.0, 1.0, if active { 0.98 } else { 0.68 }),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: kr,
+                action: WidgetAction::SetDraftKind(code),
+            });
+        }
+        cy += seg_h + 8.0;
+
+        // Row 2: Name input (left 54%) + Global Hotkey recorder (right 46%)
+        let gap = 8.0;
+        let name_w = ((w - gap) * 0.54).max(110.0);
+        let hk_w = (w - gap - name_w).max(96.0);
+        let hk_x = x + name_w + gap;
+
+        r.draw_text(
+            tr.shortcuts_name_label,
+            x + 2.0,
+            cy,
+            name_w,
+            13.0,
+            family,
+            10.0 * fscale,
+            600,
+            Rgba::new(1.0, 1.0, 1.0, 0.62),
+            TextAlign::Left,
+            crisp,
+        );
+        r.draw_text(
+            tr.shortcuts_hotkey_label,
+            hk_x + 2.0,
+            cy,
+            hk_w,
+            13.0,
+            family,
+            10.0 * fscale,
+            600,
+            Rgba::new(1.0, 1.0, 1.0, 0.62),
+            TextAlign::Left,
+            crisp,
+        );
+        cy += 15.0;
+
+        let name_rect = RectF {
+            x,
+            y: cy,
+            w: name_w,
+            h: 27.0,
+        };
+        self.draw_text_input_box(
+            r,
+            name_rect,
+            FieldId::ShortcutName,
+            tr.shortcuts_name_label,
+            accent,
+            family,
+            fscale,
+            crisp,
+        );
+
+        let has_hk = !draft.hotkey.trim().is_empty();
+        let clear_w = if has_hk && !self.recording_hotkey {
+            24.0
+        } else {
+            0.0
+        };
+        let rec_rect = RectF {
+            x: hk_x,
+            y: cy,
+            w: (hk_w - clear_w - if clear_w > 0.0 { 4.0 } else { 0.0 }).max(60.0),
+            h: 27.0,
+        };
+        let rec_hov = rec_rect.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(
+            rec_rect.x,
+            rec_rect.y,
+            rec_rect.w,
+            rec_rect.h,
+            8.0,
+            if self.recording_hotkey {
+                accent.with_alpha(0.24)
+            } else if has_hk {
+                Rgba::new(1.0, 1.0, 1.0, if rec_hov { 0.16 } else { 0.11 })
+            } else {
+                Rgba::new(0.0, 0.0, 0.0, if rec_hov { 0.34 } else { 0.24 })
+            },
+        );
+        r.draw_rounded_rect(
+            rec_rect.x,
+            rec_rect.y,
+            rec_rect.w,
+            rec_rect.h,
+            8.0,
+            if self.recording_hotkey { 1.25 } else { 0.8 },
+            if self.recording_hotkey {
+                accent.with_alpha(0.95)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.20)
+            },
+        );
+        let hk_display = if self.recording_hotkey {
+            tr.shortcuts_recording.to_string()
+        } else if has_hk {
+            draft.hotkey.clone()
+        } else {
+            tr.shortcuts_record_hint.to_string()
+        };
+        r.draw_text(
+            &hk_display,
+            rec_rect.x + 6.0,
+            rec_rect.y,
+            (rec_rect.w - 12.0).max(20.0),
+            rec_rect.h,
+            family,
+            10.5 * fscale,
+            if self.recording_hotkey || has_hk { 600 } else { 500 },
+            if self.recording_hotkey {
+                accent
+            } else if has_hk {
+                Rgba::new(1.0, 1.0, 1.0, 0.96)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.50)
+            },
+            TextAlign::Center,
+            crisp,
+        );
+        self.widgets.push(HitItem {
+            rect: rec_rect,
+            action: WidgetAction::StartRecordHotkey,
+        });
+
+        if clear_w > 0.0 {
+            let clr_r = RectF {
+                x: rec_rect.x + rec_rect.w + 4.0,
+                y: cy,
+                w: clear_w,
+                h: 27.0,
+            };
+            let chov = clr_r.contains(self.mouse_x, self.mouse_y);
+            r.fill_rounded_rect(
+                clr_r.x,
+                clr_r.y,
+                clr_r.w,
+                clr_r.h,
+                8.0,
+                Rgba::new(1.0, 1.0, 1.0, if chov { 0.18 } else { 0.09 }),
+            );
+            r.draw_text(
+                "×",
+                clr_r.x,
+                clr_r.y,
+                clr_r.w,
+                clr_r.h,
+                family,
+                13.0 * fscale,
+                600,
+                Rgba::new(1.0, 1.0, 1.0, 0.78),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: clr_r,
+                action: WidgetAction::ClearDraftHotkey,
+            });
+        }
+        cy += 34.0;
+
+        // Row 3: Dynamic Target Configuration per action kind
+        match draft.kind.as_str() {
+            "url" => {
+                r.draw_text(
+                    tr.shortcuts_url_label,
+                    x + 2.0,
+                    cy,
+                    w,
+                    13.0,
+                    family,
+                    10.0 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.62),
+                    TextAlign::Left,
+                    crisp,
+                );
+                cy += 15.0;
+                self.draw_text_input_box(
+                    r,
+                    RectF {
+                        x,
+                        y: cy,
+                        w,
+                        h: 27.0,
+                    },
+                    FieldId::ShortcutTarget,
+                    "https://youtube.com",
+                    accent,
+                    family,
+                    fscale,
+                    crisp,
+                );
+                cy += 32.0;
+
+                // Quick website preset chips
+                let presets = [
+                    ("YouTube", "https://www.youtube.com"),
+                    ("ChatGPT", "https://chatgpt.com"),
+                    ("Facebook", "https://www.facebook.com"),
+                    ("Gmail", "https://mail.google.com"),
+                ];
+                let chip_gap = 6.0;
+                let chip_w = (w - chip_gap * (presets.len() as f32 - 1.0)) / presets.len() as f32;
+                for (i, (label, url)) in presets.iter().enumerate() {
+                    let cr = RectF {
+                        x: x + i as f32 * (chip_w + chip_gap),
+                        y: cy,
+                        w: chip_w,
+                        h: 22.0,
+                    };
+                    let hov = cr.contains(self.mouse_x, self.mouse_y);
+                    let active = draft.target.eq_ignore_ascii_case(url);
+                    r.fill_rounded_rect(
+                        cr.x,
+                        cr.y,
+                        cr.w,
+                        cr.h,
+                        7.0,
+                        if active {
+                            accent.with_alpha(0.24)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.07 })
+                        },
+                    );
+                    r.draw_text(
+                        label,
+                        cr.x,
+                        cr.y,
+                        cr.w,
+                        cr.h,
+                        family,
+                        10.0 * fscale,
+                        600,
+                        Rgba::new(1.0, 1.0, 1.0, if active { 0.98 } else { 0.78 }),
+                        TextAlign::Center,
+                        crisp,
+                    );
+                    self.widgets.push(HitItem {
+                        rect: cr,
+                        action: WidgetAction::SetDraftTarget(label, url),
+                    });
+                }
+                cy += 28.0;
+            }
+            "app" => {
+                r.draw_text(
+                    tr.shortcuts_app_label,
+                    x + 2.0,
+                    cy,
+                    w,
+                    13.0,
+                    family,
+                    10.0 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.62),
+                    TextAlign::Left,
+                    crisp,
+                );
+                cy += 15.0;
+                let browse_w = 82.0;
+                self.draw_text_input_box(
+                    r,
+                    RectF {
+                        x,
+                        y: cy,
+                        w: (w - browse_w - 6.0).max(100.0),
+                        h: 27.0,
+                    },
+                    FieldId::ShortcutTarget,
+                    "C:\\Program Files\\...\\app.exe",
+                    accent,
+                    family,
+                    fscale,
+                    crisp,
+                );
+                let br = RectF {
+                    x: x + w - browse_w,
+                    y: cy,
+                    w: browse_w,
+                    h: 27.0,
+                };
+                let bhov = br.contains(self.mouse_x, self.mouse_y);
+                r.fill_rounded_rect(
+                    br.x,
+                    br.y,
+                    br.w,
+                    br.h,
+                    8.0,
+                    Rgba::new(1.0, 1.0, 1.0, if bhov { 0.20 } else { 0.12 }),
+                );
+                r.draw_rounded_rect(
+                    br.x,
+                    br.y,
+                    br.w,
+                    br.h,
+                    8.0,
+                    0.8,
+                    Rgba::new(1.0, 1.0, 1.0, 0.22),
+                );
+                r.draw_text(
+                    tr.shortcuts_browse_app,
+                    br.x,
+                    br.y,
+                    br.w,
+                    br.h,
+                    family,
+                    10.5 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.94),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: br,
+                    action: WidgetAction::BrowseShortcutApp,
+                });
+                cy += 32.0;
+
+                let app_presets = [
+                    ("Terminal", "wt.exe"),
+                    ("Notepad", "notepad.exe"),
+                    ("Explorer", "explorer.exe"),
+                    ("Calculator", "calc.exe"),
+                ];
+                let chip_gap = 6.0;
+                let chip_w =
+                    (w - chip_gap * (app_presets.len() as f32 - 1.0)) / app_presets.len() as f32;
+                for (i, (label, path)) in app_presets.iter().enumerate() {
+                    let cr = RectF {
+                        x: x + i as f32 * (chip_w + chip_gap),
+                        y: cy,
+                        w: chip_w,
+                        h: 22.0,
+                    };
+                    let hov = cr.contains(self.mouse_x, self.mouse_y);
+                    let active = draft.target.eq_ignore_ascii_case(path);
+                    r.fill_rounded_rect(
+                        cr.x,
+                        cr.y,
+                        cr.w,
+                        cr.h,
+                        7.0,
+                        if active {
+                            accent.with_alpha(0.24)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, if hov { 0.14 } else { 0.07 })
+                        },
+                    );
+                    r.draw_text(
+                        label,
+                        cr.x,
+                        cr.y,
+                        cr.w,
+                        cr.h,
+                        family,
+                        10.0 * fscale,
+                        600,
+                        Rgba::new(1.0, 1.0, 1.0, if active { 0.98 } else { 0.78 }),
+                        TextAlign::Center,
+                        crisp,
+                    );
+                    self.widgets.push(HitItem {
+                        rect: cr,
+                        action: WidgetAction::SetDraftTarget(label, path),
+                    });
+                }
+                cy += 28.0;
+            }
+            "display" => {
+                r.draw_text(
+                    tr.shortcuts_display_label,
+                    x + 2.0,
+                    cy,
+                    w,
+                    13.0,
+                    family,
+                    10.0 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.62),
+                    TextAlign::Left,
+                    crisp,
+                );
+                cy += 15.0;
+                let disp_presets = [
+                    (tr.shortcuts_display_native, 0u32, 0u32, "default"),
+                    ("4:3 · 1440×1080", 1440, 1080, "stretch"),
+                    ("4:3 · 1280×960", 1280, 960, "stretch"),
+                    ("16:10 · 1728×1080", 1728, 1080, "stretch"),
+                ];
+                let p_gap = 6.0;
+                let pw = (w - p_gap * 3.0) / 4.0;
+                for (i, (label, dw, dh, sc)) in disp_presets.iter().enumerate() {
+                    let pr = RectF {
+                        x: x + i as f32 * (pw + p_gap),
+                        y: cy,
+                        w: pw,
+                        h: 26.0,
+                    };
+                    let active = draft.disp_width == *dw && draft.disp_height == *dh;
+                    let hov = pr.contains(self.mouse_x, self.mouse_y);
+                    r.fill_rounded_rect(
+                        pr.x,
+                        pr.y,
+                        pr.w,
+                        pr.h,
+                        8.0,
+                        if active {
+                            accent.with_alpha(0.28)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, if hov { 0.15 } else { 0.08 })
+                        },
+                    );
+                    if active {
+                        r.draw_rounded_rect(
+                            pr.x,
+                            pr.y,
+                            pr.w,
+                            pr.h,
+                            8.0,
+                            0.9,
+                            accent.with_alpha(0.75),
+                        );
+                    }
+                    r.draw_text(
+                        label,
+                        pr.x + 2.0,
+                        pr.y,
+                        (pr.w - 4.0).max(20.0),
+                        pr.h,
+                        family,
+                        9.6 * fscale,
+                        if active { 700 } else { 500 },
+                        Rgba::new(1.0, 1.0, 1.0, if active { 1.0 } else { 0.80 }),
+                        TextAlign::Center,
+                        crisp,
+                    );
+                    self.widgets.push(HitItem {
+                        rect: pr,
+                        action: WidgetAction::SetDraftDisplayPreset {
+                            width: *dw,
+                            height: *dh,
+                            scaling: sc,
+                        },
+                    });
+                }
+                cy += 32.0;
+
+                // Scaling pills
+                let scales = [
+                    ("stretch", tr.display_scaling_stretch),
+                    ("center", tr.display_scaling_center),
+                    ("default", tr.display_scaling_default),
+                ];
+                let sw = (w - 12.0) / 3.0;
+                for (i, (code, label)) in scales.iter().enumerate() {
+                    let sr = RectF {
+                        x: x + i as f32 * (sw + 6.0),
+                        y: cy,
+                        w: sw,
+                        h: 22.0,
+                    };
+                    let active = draft.disp_scaling == *code;
+                    let hov = sr.contains(self.mouse_x, self.mouse_y);
+                    r.fill_rounded_rect(
+                        sr.x,
+                        sr.y,
+                        sr.w,
+                        sr.h,
+                        7.0,
+                        if active {
+                            Rgba::new(1.0, 1.0, 1.0, 0.22)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, if hov { 0.13 } else { 0.06 })
+                        },
+                    );
+                    r.draw_text(
+                        label,
+                        sr.x,
+                        sr.y,
+                        sr.w,
+                        sr.h,
+                        family,
+                        10.0 * fscale,
+                        if active { 700 } else { 500 },
+                        Rgba::new(1.0, 1.0, 1.0, if active { 0.98 } else { 0.72 }),
+                        TextAlign::Center,
+                        crisp,
+                    );
+                    self.widgets.push(HitItem {
+                        rect: sr,
+                        action: WidgetAction::SetDraftDisplayScaling(code),
+                    });
+                }
+                cy += 28.0;
+            }
+            _ => {
+                let info = match draft.kind.as_str() {
+                    "audio" => tr.shortcuts_audio_cycle,
+                    "mute" => tr.shortcuts_kind_mute,
+                    _ => tr.shortcuts_kind_island,
+                };
+                r.fill_rounded_rect(x, cy + 4.0, w, 40.0, 10.0, Rgba::new(1.0, 1.0, 1.0, 0.06));
+                r.draw_rounded_rect(
+                    x,
+                    cy + 4.0,
+                    w,
+                    40.0,
+                    10.0,
+                    0.75,
+                    Rgba::new(1.0, 1.0, 1.0, 0.12),
+                );
+                r.draw_text(
+                    info,
+                    x + 12.0,
+                    cy + 4.0,
+                    (w - 24.0).max(40.0),
+                    40.0,
+                    family,
+                    11.0 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.80),
+                    TextAlign::Center,
+                    crisp,
+                );
+                cy += 54.0;
+            }
+        }
+
+        // Row 4: macOS Dialog Action Buttons (Cancel / Save)
+        cy += 4.0;
+        let btn_h = 28.0;
+        let save_w = 88.0;
+        let cancel_w = 78.0;
+        let save_r = RectF {
+            x: x + w - save_w,
+            y: cy,
+            w: save_w,
+            h: btn_h,
+        };
+        let cancel_r = RectF {
+            x: save_r.x - cancel_w - 8.0,
+            y: cy,
+            w: cancel_w,
+            h: btn_h,
+        };
+
+        let sheet_title = if draft.editing_id.is_some() {
+            tr.shortcuts_edit_title
+        } else {
+            tr.shortcuts_new_title
+        };
+        r.draw_text(
+            sheet_title,
+            x + 2.0,
+            cy,
+            (cancel_r.x - x - 10.0).max(60.0),
+            btn_h,
+            family,
+            11.0 * fscale,
+            600,
+            Rgba::new(1.0, 1.0, 1.0, 0.58),
+            TextAlign::Left,
+            crisp,
+        );
+
+        let chov = cancel_r.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(
+            cancel_r.x,
+            cancel_r.y,
+            cancel_r.w,
+            cancel_r.h,
+            8.0,
+            Rgba::new(1.0, 1.0, 1.0, if chov { 0.18 } else { 0.10 }),
+        );
+        r.draw_text(
+            tr.shortcuts_cancel,
+            cancel_r.x,
+            cancel_r.y,
+            cancel_r.w,
+            cancel_r.h,
+            family,
+            11.0 * fscale,
+            600,
+            Rgba::new(1.0, 1.0, 1.0, 0.88),
+            TextAlign::Center,
+            crisp,
+        );
+        self.widgets.push(HitItem {
+            rect: cancel_r,
+            action: WidgetAction::CancelShortcutEdit,
+        });
+
+        let shov = save_r.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(
+            save_r.x,
+            save_r.y,
+            save_r.w,
+            save_r.h,
+            8.0,
+            accent.with_alpha(if shov { 1.0 } else { 0.90 }),
+        );
+        r.draw_text(
+            tr.shortcuts_save,
+            save_r.x,
+            save_r.y,
+            save_r.w,
+            save_r.h,
+            family,
+            11.0 * fscale,
+            700,
+            Rgba::new(1.0, 1.0, 1.0, 0.99),
+            TextAlign::Center,
+            crisp,
+        );
+        self.widgets.push(HitItem {
+            rect: save_r,
+            action: WidgetAction::SaveShortcutEdit,
+        });
+
+        cy + btn_h + 6.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn render_studio(
         &mut self,
         r: &mut NativeRenderer,
@@ -7990,60 +10288,108 @@ impl UiState {
         let lang = Lang::from_code(&self.config.language);
         let tr = i18n::tr(lang);
 
-        // Top Row: Back + Title + [EN | VI | 中文] + Close X
-        let back_rect = RectF {
+        // macOS Window Titlebar: Authentic Traffic Lights (Close / Back / Optimize RAM) + Title + Language Segmented Control
+        let tl_y = cy + 22.0;
+        let tl_cluster = RectF {
             x: inner_x,
-            y: cy + 14.0,
-            w: 28.0,
-            h: 28.0,
+            y: cy + 12.0,
+            w: 56.0,
+            h: 20.0,
         };
-        r.fill_circle(
-            back_rect.x + 14.0,
-            back_rect.y + 14.0,
-            14.0,
-            Rgba::new(
-                1.0,
-                1.0,
-                1.0,
-                if back_rect.contains(self.mouse_x, self.mouse_y) {
-                    0.24
-                } else {
-                    0.12
-                },
+        let tl_hov = tl_cluster.contains(self.mouse_x, self.mouse_y);
+        let lights = [
+            (
+                inner_x + 6.0,
+                Rgba::u8(255, 95, 87, 1.0),
+                "×",
+                WidgetAction::CollapseAll,
             ),
-        );
-        draw_back_icon(r, back_rect.x + 14.0, back_rect.y + 14.0, Rgba::new(1.0, 1.0, 1.0, 0.94));
-        self.widgets.push(HitItem {
-            rect: back_rect,
-            action: WidgetAction::CloseStudio,
-        });
+            (
+                inner_x + 26.0,
+                Rgba::u8(254, 188, 46, 1.0),
+                "‹",
+                WidgetAction::CloseStudio,
+            ),
+            (
+                inner_x + 46.0,
+                Rgba::u8(40, 200, 64, 1.0),
+                "−",
+                WidgetAction::TrimRam,
+            ),
+        ];
+        for (lx, col, glyph, act) in lights {
+            r.fill_circle(lx, tl_y, 6.2, col);
+            r.draw_rounded_rect(
+                lx - 6.2,
+                tl_y - 6.2,
+                12.4,
+                12.4,
+                6.2,
+                0.7,
+                Rgba::new(0.0, 0.0, 0.0, 0.25),
+            );
+            if tl_hov {
+                r.draw_text(
+                    glyph,
+                    lx - 6.0,
+                    tl_y - 6.5,
+                    12.0,
+                    12.5,
+                    family,
+                    9.5,
+                    800,
+                    Rgba::new(0.12, 0.06, 0.04, 0.82),
+                    TextAlign::Center,
+                    crisp,
+                );
+            }
+            self.widgets.push(HitItem {
+                rect: RectF {
+                    x: lx - 8.5,
+                    y: tl_y - 8.5,
+                    w: 17.0,
+                    h: 17.0,
+                },
+                action: act,
+            });
+        }
 
+        // Centered macOS Window Title
         r.draw_text(
             tr.studio_title,
-            inner_x + 36.0,
-            cy + 14.0,
-            inner_w - 190.0,
-            28.0,
+            inner_x + 70.0,
+            cy + 10.0,
+            inner_w - 196.0,
+            24.0,
             family,
-            13.5 * fscale,
+            13.2 * fscale,
             700,
-            Rgba::new(1.0, 1.0, 1.0, 0.96),
+            Rgba::new(1.0, 1.0, 1.0, 0.94),
             TextAlign::Left,
             crisp,
         );
 
-        // Compact 1-click language switcher (EN | VI | 中文) in Studio header
+        // macOS Segmented Language Control (EN | VI | 中文)
         let lang_box_w = 114.0;
         let lang_box_h = 24.0;
-        let lang_box_x = inner_x + inner_w - 28.0 - 8.0 - lang_box_w;
-        let lang_box_y = cy + 16.0;
+        let lang_box_x = inner_x + inner_w - lang_box_w;
+        let lang_box_y = cy + 10.0;
         r.fill_rounded_rect(
             lang_box_x,
             lang_box_y,
             lang_box_w,
             lang_box_h,
-            12.0,
-            Rgba::new(1.0, 1.0, 1.0, 0.10),
+            8.0,
+            Rgba::new(0.0, 0.0, 0.0, 0.28),
+        );
+        r.draw_rounded_rect(
+            lang_box_x,
+            lang_box_y,
+            lang_box_w,
+            lang_box_h,
+            8.0,
+            0.7,
+            Rgba::new(1.0, 1.0, 1.0, 0.12),
         );
         let lang_items = [("EN", "en", Lang::En), ("VI", "vi", Lang::Vi), ("中文", "zh", Lang::Zh)];
         let seg_w = (lang_box_w - 4.0) / 3.0;
@@ -8062,11 +10408,11 @@ impl UiState {
                     lr.y,
                     lr.w,
                     lr.h,
-                    10.0,
+                    6.0,
                     if active {
-                        Rgba::new(1.0, 1.0, 1.0, 0.24)
+                        Rgba::new(1.0, 1.0, 1.0, 0.22)
                     } else {
-                        Rgba::new(1.0, 1.0, 1.0, 0.14)
+                        Rgba::new(1.0, 1.0, 1.0, 0.10)
                     },
                 );
             }
@@ -8077,12 +10423,12 @@ impl UiState {
                 lr.w,
                 lr.h,
                 family,
-                10.5 * fscale,
-                if active { 700 } else { 600 },
+                10.2 * fscale,
+                if active { 700 } else { 500 },
                 if active {
-                    accent
+                    Rgba::new(1.0, 1.0, 1.0, 0.99)
                 } else {
-                    Rgba::new(1.0, 1.0, 1.0, 0.78)
+                    Rgba::new(1.0, 1.0, 1.0, 0.68)
                 },
                 TextAlign::Center,
                 crisp,
@@ -8093,76 +10439,44 @@ impl UiState {
             });
         }
 
-        let close_rect = RectF {
-            x: inner_x + inner_w - 28.0,
-            y: cy + 14.0,
-            w: 28.0,
-            h: 28.0,
-        };
-        r.fill_circle(
-            close_rect.x + 14.0,
-            close_rect.y + 14.0,
-            14.0,
-            Rgba::new(
-                1.0,
-                1.0,
-                1.0,
-                if close_rect.contains(self.mouse_x, self.mouse_y) {
-                    0.24
-                } else {
-                    0.12
-                },
-            ),
-        );
-        draw_close_icon(
-            r,
-            close_rect.x + 14.0,
-            close_rect.y + 14.0,
-            Rgba::new(1.0, 1.0, 1.0, 0.94),
-        );
-        self.widgets.push(HitItem {
-            rect: close_rect,
-            action: WidgetAction::CollapseAll,
-        });
-
-        // Row 2: 4 Clean Tabs (Engine / Glass / Island / IME & Display) with silky sliding indicator
-        let nav_y = cy + 50.0;
+        // Row 2: 5-Tab macOS NSSegmentedControl (Performance / Appearance / Behavior / Shortcuts / Utilities)
+        let nav_y = cy + 44.0;
         let nav_h = 30.0;
-        r.fill_rounded_rect(inner_x, nav_y, inner_w, nav_h, 15.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
-        r.draw_rounded_rect(inner_x, nav_y, inner_w, nav_h, 15.0, 0.75, Rgba::new(1.0, 1.0, 1.0, 0.14));
+        r.fill_rounded_rect(inner_x, nav_y, inner_w, nav_h, 9.0, Rgba::new(0.0, 0.0, 0.0, 0.30));
+        r.draw_rounded_rect(inner_x, nav_y, inner_w, nav_h, 9.0, 0.75, Rgba::new(1.0, 1.0, 1.0, 0.12));
         let tabs = [
             (StudioTab::Engine, tr.tab_engine),
             (StudioTab::Glass, tr.tab_glass),
             (StudioTab::Island, tr.tab_island),
+            (StudioTab::Shortcuts, tr.tab_shortcuts),
             (StudioTab::Tools, tr.tab_tools),
         ];
-        let tab_w = (inner_w - 8.0) / 4.0;
-        // Smooth sliding active tab capsule
-        let slide_idx = self.studio_tab_anim.clamp(0.0, 3.0);
-        let ind_x = inner_x + 4.0 + slide_idx * tab_w;
+        let tab_w = (inner_w - 6.0) / tabs.len() as f32;
+        let slide_idx = self.studio_tab_anim.clamp(0.0, (tabs.len() - 1) as f32);
+        let ind_x = inner_x + 3.0 + slide_idx * tab_w;
         r.fill_rounded_rect(
             ind_x,
-            nav_y + 3.0,
-            tab_w - 2.0,
-            nav_h - 6.0,
-            12.0,
-            accent.with_alpha(0.24),
+            nav_y + 2.5,
+            tab_w,
+            nav_h - 5.0,
+            7.0,
+            Rgba::new(1.0, 1.0, 1.0, 0.21),
         );
         r.draw_rounded_rect(
             ind_x,
-            nav_y + 3.0,
-            tab_w - 2.0,
-            nav_h - 6.0,
-            12.0,
-            0.9,
-            accent.with_alpha(0.55),
+            nav_y + 2.5,
+            tab_w,
+            nav_h - 5.0,
+            7.0,
+            0.75,
+            Rgba::new(1.0, 1.0, 1.0, 0.26),
         );
         for (i, (tab, label)) in tabs.iter().enumerate() {
             let tr_rect = RectF {
-                x: inner_x + 4.0 + i as f32 * tab_w,
-                y: nav_y + 3.0,
-                w: tab_w - 2.0,
-                h: nav_h - 6.0,
+                x: inner_x + 3.0 + i as f32 * tab_w,
+                y: nav_y + 2.5,
+                w: tab_w,
+                h: nav_h - 5.0,
             };
             let active = self.studio_tab == *tab;
             let hov = tr_rect.contains(self.mouse_x, self.mouse_y);
@@ -8172,8 +10486,8 @@ impl UiState {
                     tr_rect.y,
                     tr_rect.w,
                     tr_rect.h,
-                    12.0,
-                    Rgba::new(1.0, 1.0, 1.0, 0.10),
+                    7.0,
+                    Rgba::new(1.0, 1.0, 1.0, 0.08),
                 );
             }
             r.draw_text(
@@ -8183,9 +10497,9 @@ impl UiState {
                 tr_rect.w,
                 tr_rect.h,
                 family,
-                11.3 * fscale,
-                if active { 700 } else { 600 },
-                Rgba::new(1.0, 1.0, 1.0, if active { 1.0 } else { 0.76 }),
+                10.8 * fscale,
+                if active { 600 } else { 500 },
+                Rgba::new(1.0, 1.0, 1.0, if active { 0.99 } else { 0.70 }),
                 TextAlign::Center,
                 crisp,
             );
@@ -8206,10 +10520,10 @@ impl UiState {
 
         match self.studio_tab {
             StudioTab::Engine => {
-                // Hardware Telemetry Strip (TRUE Total RAM!)
+                // Hardware Telemetry Strip (macOS clean grouped bar)
                 let strip_h = 36.0;
-                r.fill_rounded_rect(inner_x, y, row_w, strip_h, 12.0, accent.with_alpha(0.14));
-                r.draw_rounded_rect(inner_x, y, row_w, strip_h, 12.0, 1.0, accent.with_alpha(0.32));
+                r.fill_rounded_rect(inner_x, y, row_w, strip_h, 11.0, Rgba::new(1.0, 1.0, 1.0, 0.065));
+                r.draw_rounded_rect(inner_x, y, row_w, strip_h, 11.0, 0.75, Rgba::new(1.0, 1.0, 1.0, 0.12));
                 let fps_label = if self.live_fps > 0 {
                     format!("{} FPS", self.live_fps)
                 } else {
@@ -9545,6 +11859,475 @@ impl UiState {
                 }
                 y += rrow_h + 6.0;
             }
+            StudioTab::Shortcuts => {
+                // Header bar: Title + description + "+ New" macOS primary button
+                let hdr_h = 36.0;
+                r.fill_rounded_rect(
+                    inner_x,
+                    y,
+                    row_w,
+                    hdr_h,
+                    11.0,
+                    Rgba::new(1.0, 1.0, 1.0, 0.06),
+                );
+                r.draw_rounded_rect(
+                    inner_x,
+                    y,
+                    row_w,
+                    hdr_h,
+                    11.0,
+                    0.75,
+                    Rgba::new(1.0, 1.0, 1.0, 0.11),
+                );
+                r.draw_text(
+                    tr.shortcuts_footer_hint,
+                    inner_x + 12.0,
+                    y,
+                    (row_w - 110.0).max(120.0),
+                    hdr_h,
+                    family,
+                    10.8 * fscale,
+                    500,
+                    Rgba::new(1.0, 1.0, 1.0, 0.72),
+                    TextAlign::Left,
+                    crisp,
+                );
+                let add_w = (r.measure_text_width(tr.shortcuts_add, family, 11.0 * fscale, 600)
+                    + 22.0)
+                    .max(76.0);
+                let add_btn = RectF {
+                    x: inner_x + row_w - add_w - 6.0,
+                    y: y + 6.0,
+                    w: add_w,
+                    h: 24.0,
+                };
+                let ahov = add_btn.contains(self.mouse_x, self.mouse_y);
+                r.fill_rounded_rect(
+                    add_btn.x,
+                    add_btn.y,
+                    add_btn.w,
+                    add_btn.h,
+                    8.0,
+                    accent.with_alpha(if ahov { 1.0 } else { 0.88 }),
+                );
+                r.draw_text(
+                    tr.shortcuts_add,
+                    add_btn.x,
+                    add_btn.y,
+                    add_btn.w,
+                    add_btn.h,
+                    family,
+                    10.8 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.99),
+                    TextAlign::Center,
+                    crisp,
+                );
+                if add_btn.y + add_btn.h > view_y && add_btn.y < view_y + view_h {
+                    self.widgets.push(HitItem {
+                        rect: add_btn,
+                        action: WidgetAction::OpenShortcutNew,
+                    });
+                }
+                y += hdr_h + 8.0;
+
+                // Inline macOS Shortcut Editor Sheet when creating or editing
+                if self.shortcut_draft.is_some() {
+                    let card_top = y;
+                    let card_h = 216.0;
+                    r.fill_rounded_rect(
+                        inner_x,
+                        card_top,
+                        row_w,
+                        card_h,
+                        12.0,
+                        Rgba::new(1.0, 1.0, 1.0, 0.08),
+                    );
+                    r.draw_rounded_rect(
+                        inner_x,
+                        card_top,
+                        row_w,
+                        card_h,
+                        12.0,
+                        0.9,
+                        accent.with_alpha(0.45),
+                    );
+                    let editor_end = self.render_shortcut_editor(
+                        r,
+                        inner_x + 12.0,
+                        card_top + 10.0,
+                        row_w - 24.0,
+                        card_h - 16.0,
+                        accent,
+                        family,
+                        fscale,
+                        crisp,
+                    );
+                    y = editor_end.max(card_top + card_h) + 8.0;
+                }
+
+                // Shortcut rows list
+                let list = self.config.shortcuts.clone();
+                if list.is_empty() {
+                    r.draw_text(
+                        tr.shortcuts_empty,
+                        inner_x + 12.0,
+                        y + 24.0,
+                        row_w - 24.0,
+                        24.0,
+                        family,
+                        11.5 * fscale,
+                        500,
+                        Rgba::new(1.0, 1.0, 1.0, 0.56),
+                        TextAlign::Center,
+                        crisp,
+                    );
+                    y += 64.0;
+                } else {
+                    for sc in &list {
+                        let rh = 52.0;
+                        if y + rh > view_y && y < view_y + view_h {
+                            let row_r = RectF {
+                                x: inner_x,
+                                y,
+                                w: row_w,
+                                h: rh,
+                            };
+                            let rhov = row_r.contains(self.mouse_x, self.mouse_y);
+                            r.fill_rounded_rect(
+                                row_r.x,
+                                row_r.y,
+                                row_r.w,
+                                row_r.h,
+                                11.0,
+                                Rgba::new(1.0, 1.0, 1.0, if rhov { 0.095 } else { 0.06 }),
+                            );
+                            r.draw_rounded_rect(
+                                row_r.x,
+                                row_r.y,
+                                row_r.w,
+                                row_r.h,
+                                11.0,
+                                0.75,
+                                Rgba::new(1.0, 1.0, 1.0, if rhov { 0.16 } else { 0.10 }),
+                            );
+
+                            let (kind_lbl, kind_col, detail) = match &sc.action {
+                                ShortcutAction::OpenUrl { url } => (
+                                    tr.shortcuts_kind_url,
+                                    Rgba::u8(10, 132, 255, 1.0),
+                                    url.clone(),
+                                ),
+                                ShortcutAction::LaunchApp { path, .. } => (
+                                    tr.shortcuts_kind_app,
+                                    Rgba::u8(191, 90, 242, 1.0),
+                                    path.clone(),
+                                ),
+                                ShortcutAction::SwitchDisplay {
+                                    width,
+                                    height,
+                                    scaling,
+                                    ..
+                                } => (
+                                    tr.shortcuts_kind_display,
+                                    Rgba::u8(48, 209, 88, 1.0),
+                                    if *width == 0 || *height == 0 {
+                                        tr.shortcuts_display_native.to_string()
+                                    } else {
+                                        format!("{}×{} ({})", width, height, scaling)
+                                    },
+                                ),
+                                ShortcutAction::SwitchAudioDevice { device_name_hint } => (
+                                    tr.shortcuts_kind_audio,
+                                    Rgba::u8(100, 210, 255, 1.0),
+                                    if device_name_hint.is_empty() {
+                                        tr.shortcuts_audio_cycle.to_string()
+                                    } else {
+                                        device_name_hint.clone()
+                                    },
+                                ),
+                                ShortcutAction::ToggleMute => (
+                                    tr.shortcuts_kind_mute,
+                                    Rgba::u8(255, 159, 10, 1.0),
+                                    tr.shortcuts_kind_mute.to_string(),
+                                ),
+                                ShortcutAction::ToggleIsland => (
+                                    tr.shortcuts_kind_island,
+                                    Rgba::u8(255, 55, 95, 1.0),
+                                    tr.shortcuts_kind_island.to_string(),
+                                ),
+                            };
+
+                            // Kind pill badge
+                            let badge_w =
+                                (r.measure_text_width(kind_lbl, family, 9.4 * fscale, 700) + 14.0)
+                                    .max(52.0);
+                            r.fill_rounded_rect(
+                                row_r.x + 10.0,
+                                row_r.y + 8.0,
+                                badge_w,
+                                17.0,
+                                6.0,
+                                kind_col.with_alpha(0.20),
+                            );
+                            r.draw_text(
+                                kind_lbl,
+                                row_r.x + 10.0,
+                                row_r.y + 8.0,
+                                badge_w,
+                                17.0,
+                                family,
+                                9.4 * fscale,
+                                700,
+                                kind_col,
+                                TextAlign::Center,
+                                crisp,
+                            );
+
+                            // Right controls: Toggle Switch + Delete + Edit + Run + Hotkey badge
+                            let sw_r = RectF {
+                                x: row_r.x + row_r.w - 44.0,
+                                y: row_r.y + 15.5,
+                                w: 34.0,
+                                h: 20.0,
+                            };
+                            let del_r = RectF {
+                                x: sw_r.x - 28.0,
+                                y: row_r.y + 13.0,
+                                w: 24.0,
+                                h: 24.0,
+                            };
+                            let edit_r = RectF {
+                                x: del_r.x - 28.0,
+                                y: row_r.y + 13.0,
+                                w: 24.0,
+                                h: 24.0,
+                            };
+                            let run_r = RectF {
+                                x: edit_r.x - 28.0,
+                                y: row_r.y + 13.0,
+                                w: 24.0,
+                                h: 24.0,
+                            };
+
+                            let has_conflict = self.hotkey_conflicts.contains(&sc.id);
+                            let hk_text = if has_conflict {
+                                format!("! {}", tr.shortcuts_conflict)
+                            } else {
+                                sc.hotkey.clone()
+                            };
+                            let hk_w = if hk_text.trim().is_empty() {
+                                0.0
+                            } else {
+                                (r.measure_text_width(&hk_text, family, 9.8 * fscale, 600) + 14.0)
+                                    .clamp(48.0, 118.0)
+                            };
+                            let left_max_w = (run_r.x - (row_r.x + 12.0) - hk_w - 14.0).max(80.0);
+
+                            // Title next to kind badge
+                            r.draw_text(
+                                &sc.name,
+                                row_r.x + 10.0 + badge_w + 8.0,
+                                row_r.y + 7.5,
+                                (left_max_w - badge_w - 8.0).max(50.0),
+                                18.0,
+                                family,
+                                11.8 * fscale,
+                                600,
+                                Rgba::new(1.0, 1.0, 1.0, if sc.enabled { 0.96 } else { 0.50 }),
+                                TextAlign::Left,
+                                crisp,
+                            );
+                            // Target subtitle
+                            r.draw_text(
+                                &detail,
+                                row_r.x + 10.0,
+                                row_r.y + 28.0,
+                                left_max_w,
+                                16.0,
+                                family,
+                                10.2 * fscale,
+                                base_w,
+                                Rgba::new(1.0, 1.0, 1.0, 0.54),
+                                TextAlign::Left,
+                                crisp,
+                            );
+
+                            // macOS Keycap badge
+                            if hk_w > 0.0 {
+                                let hkr = RectF {
+                                    x: run_r.x - hk_w - 8.0,
+                                    y: row_r.y + 15.0,
+                                    w: hk_w,
+                                    h: 20.0,
+                                };
+                                r.fill_rounded_rect(
+                                    hkr.x,
+                                    hkr.y,
+                                    hkr.w,
+                                    hkr.h,
+                                    6.0,
+                                    if has_conflict {
+                                        Rgba::u8(255, 159, 10, 0.22)
+                                    } else {
+                                        Rgba::new(0.0, 0.0, 0.0, 0.30)
+                                    },
+                                );
+                                r.draw_rounded_rect(
+                                    hkr.x,
+                                    hkr.y,
+                                    hkr.w,
+                                    hkr.h,
+                                    6.0,
+                                    0.75,
+                                    if has_conflict {
+                                        Rgba::u8(255, 159, 10, 0.65)
+                                    } else {
+                                        Rgba::new(1.0, 1.0, 1.0, 0.16)
+                                    },
+                                );
+                                r.draw_text(
+                                    &hk_text,
+                                    hkr.x + 4.0,
+                                    hkr.y,
+                                    hkr.w - 8.0,
+                                    hkr.h,
+                                    family,
+                                    9.8 * fscale,
+                                    600,
+                                    if has_conflict {
+                                        Rgba::u8(255, 214, 10, 0.98)
+                                    } else {
+                                        Rgba::new(1.0, 1.0, 1.0, 0.88)
+                                    },
+                                    TextAlign::Center,
+                                    crisp,
+                                );
+                            }
+
+                            // Run button
+                            let run_hov = run_r.contains(self.mouse_x, self.mouse_y);
+                            r.fill_rounded_rect(
+                                run_r.x,
+                                run_r.y,
+                                run_r.w,
+                                run_r.h,
+                                7.0,
+                                if run_hov {
+                                    accent.with_alpha(0.32)
+                                } else {
+                                    Rgba::new(1.0, 1.0, 1.0, 0.09)
+                                },
+                            );
+                            r.draw_text(
+                                "▶",
+                                run_r.x + 1.0,
+                                run_r.y,
+                                run_r.w,
+                                run_r.h,
+                                family,
+                                9.2 * fscale,
+                                700,
+                                Rgba::new(1.0, 1.0, 1.0, 0.90),
+                                TextAlign::Center,
+                                crisp,
+                            );
+                            self.widgets.push(HitItem {
+                                rect: run_r,
+                                action: WidgetAction::RunShortcut(sc.id.clone()),
+                            });
+
+                            // Edit button
+                            let edit_hov = edit_r.contains(self.mouse_x, self.mouse_y);
+                            r.fill_rounded_rect(
+                                edit_r.x,
+                                edit_r.y,
+                                edit_r.w,
+                                edit_r.h,
+                                7.0,
+                                Rgba::new(1.0, 1.0, 1.0, if edit_hov { 0.20 } else { 0.09 }),
+                            );
+                            r.draw_text(
+                                "✎",
+                                edit_r.x,
+                                edit_r.y,
+                                edit_r.w,
+                                edit_r.h,
+                                family,
+                                10.5 * fscale,
+                                600,
+                                Rgba::new(1.0, 1.0, 1.0, 0.86),
+                                TextAlign::Center,
+                                crisp,
+                            );
+                            self.widgets.push(HitItem {
+                                rect: edit_r,
+                                action: WidgetAction::OpenShortcutEdit(sc.id.clone()),
+                            });
+
+                            // Delete button
+                            let del_hov = del_r.contains(self.mouse_x, self.mouse_y);
+                            r.fill_rounded_rect(
+                                del_r.x,
+                                del_r.y,
+                                del_r.w,
+                                del_r.h,
+                                7.0,
+                                if del_hov {
+                                    Rgba::u8(255, 69, 58, 0.34)
+                                } else {
+                                    Rgba::new(1.0, 1.0, 1.0, 0.08)
+                                },
+                            );
+                            r.draw_text(
+                                "×",
+                                del_r.x,
+                                del_r.y,
+                                del_r.w,
+                                del_r.h,
+                                family,
+                                12.0 * fscale,
+                                600,
+                                if del_hov {
+                                    Rgba::u8(255, 130, 122, 1.0)
+                                } else {
+                                    Rgba::new(1.0, 1.0, 1.0, 0.72)
+                                },
+                                TextAlign::Center,
+                                crisp,
+                            );
+                            self.widgets.push(HitItem {
+                                rect: del_r,
+                                action: WidgetAction::DeleteShortcut(sc.id.clone()),
+                            });
+
+                            // macOS Switch (Enable/Disable)
+                            let sw_col = if sc.enabled {
+                                Rgba::u8(48, 209, 88, 0.94)
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.18)
+                            };
+                            r.fill_rounded_rect(sw_r.x, sw_r.y, sw_r.w, sw_r.h, 10.0, sw_col);
+                            let knob_x = if sc.enabled {
+                                sw_r.x + sw_r.w - 10.0
+                            } else {
+                                sw_r.x + 10.0
+                            };
+                            r.fill_circle(
+                                knob_x,
+                                sw_r.y + 10.0,
+                                7.6,
+                                Rgba::new(1.0, 1.0, 1.0, 0.99),
+                            );
+                            self.widgets.push(HitItem {
+                                rect: sw_r,
+                                action: WidgetAction::ToggleShortcutEnabled(sc.id.clone()),
+                            });
+                        }
+                        y += rh + 7.0;
+                    }
+                }
+            }
             StudioTab::Tools => {
                 // Section 1: EVKey-style Vietnamese Typing Engine
                 y = self.draw_toggle_row(
@@ -9606,7 +12389,7 @@ impl UiState {
                             WidgetAction::SetImeHotkey("ctrl-shift"),
                         ),
                         ("Alt+Z", cur_hk == "alt-z", WidgetAction::SetImeHotkey("alt-z")),
-                        ("Off", cur_hk == "off", WidgetAction::SetImeHotkey("off")),
+                        (tr.ime_hotkey_off, cur_hk == "off", WidgetAction::SetImeHotkey("off")),
                     ],
                     accent,
                     family,
@@ -9823,7 +12606,7 @@ impl UiState {
     ) -> f32 {
         let h = 48.0;
         if y + h <= view_y || y >= view_y + view_h {
-            return y + h + 8.0;
+            return y + h + 7.0;
         }
         let card_hov = RectF { x, y, w, h }.contains(self.mouse_x, self.mouse_y);
         r.fill_rounded_rect(
@@ -9831,19 +12614,19 @@ impl UiState {
             y,
             w,
             h,
-            14.0,
-            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.11 } else { 0.08 }),
+            11.0,
+            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.095 } else { 0.06 }),
         );
         r.draw_rounded_rect(
             x,
             y,
             w,
             h,
-            14.0,
+            11.0,
             0.75,
-            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.18 } else { 0.11 }),
+            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.15 } else { 0.10 }),
         );
-        let auto_w = (r.measure_text_width(auto_label, family, 11.0 * fscale, 600) + 18.0).max(48.0);
+        let auto_w = (r.measure_text_width(auto_label, family, 10.6 * fscale, 600) + 18.0).max(48.0);
         let right_reserved = 86.0 + auto_w + 18.0;
         r.draw_text(
             title,
@@ -9854,7 +12637,7 @@ impl UiState {
             family,
             12.0 * fscale,
             600,
-            Rgba::new(1.0, 1.0, 1.0, 0.96),
+            Rgba::new(1.0, 1.0, 1.0, 0.95),
             TextAlign::Left,
             crisp,
         );
@@ -9865,9 +12648,9 @@ impl UiState {
             (w - right_reserved).max(120.0),
             16.0,
             family,
-            11.0 * fscale,
+            10.8 * fscale,
             base_w,
-            Rgba::new(1.0, 1.0, 1.0, 0.65),
+            Rgba::new(1.0, 1.0, 1.0, 0.56),
             TextAlign::Left,
             crisp,
         );
@@ -9884,24 +12667,13 @@ impl UiState {
             auto_btn.y,
             auto_btn.w,
             auto_btn.h,
-            12.0,
+            7.5,
             if is_auto {
-                Rgba::new(1.0, 1.0, 1.0, 0.24)
+                accent.with_alpha(0.90)
             } else {
-                Rgba::new(1.0, 1.0, 1.0, if hov { 0.18 } else { 0.10 })
+                Rgba::new(1.0, 1.0, 1.0, if hov { 0.15 } else { 0.08 })
             },
         );
-        if is_auto {
-            r.draw_rounded_rect(
-                auto_btn.x,
-                auto_btn.y,
-                auto_btn.w,
-                auto_btn.h,
-                12.0,
-                1.0,
-                Rgba::new(1.0, 1.0, 1.0, 0.48),
-            );
-        }
         r.draw_text(
             auto_label,
             auto_btn.x,
@@ -9909,13 +12681,9 @@ impl UiState {
             auto_btn.w,
             auto_btn.h,
             family,
-            11.0 * fscale,
-            if is_auto { 700 } else { 600 },
-            if is_auto {
-                accent
-            } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.80)
-            },
+            10.6 * fscale,
+            if is_auto { 700 } else { 500 },
+            Rgba::new(1.0, 1.0, 1.0, if is_auto { 0.99 } else { 0.78 }),
             TextAlign::Center,
             crisp,
         );
@@ -9944,7 +12712,7 @@ impl UiState {
             crisp,
         );
 
-        y + h + 8.0
+        y + h + 7.0
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9967,7 +12735,7 @@ impl UiState {
     ) -> f32 {
         let h = 48.0;
         if y + h <= view_y || y >= view_y + view_h {
-            return y + h + 8.0;
+            return y + h + 7.0;
         }
         let card_hov = RectF { x, y, w, h }.contains(self.mouse_x, self.mouse_y);
         r.fill_rounded_rect(
@@ -9975,30 +12743,30 @@ impl UiState {
             y,
             w,
             h,
-            14.0,
-            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.11 } else { 0.08 }),
+            11.0,
+            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.095 } else { 0.06 }),
         );
         r.draw_rounded_rect(
             x,
             y,
             w,
             h,
-            14.0,
+            11.0,
             0.75,
-            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.18 } else { 0.11 }),
+            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.15 } else { 0.10 }),
         );
 
         // Measure total pills width first so they NEVER wrap!
         let mut widths = [0.0f32; 8];
         let mut total_pw = 0.0f32;
         for (i, (lbl, _, _)) in pills.iter().take(widths.len()).enumerate() {
-            let pw = (r.measure_text_width(lbl, family, 11.0 * fscale, 600) + 18.0).max(40.0);
+            let pw = (r.measure_text_width(lbl, family, 10.6 * fscale, 600) + 18.0).max(40.0);
             widths[i] = pw;
             total_pw += pw;
         }
-        total_pw += (pills.len().min(widths.len()).saturating_sub(1) as f32) * 5.0;
+        total_pw += (pills.len().min(widths.len()).saturating_sub(1) as f32) * 3.0;
 
-        let label_w = (w - total_pw - 26.0).max(110.0);
+        let label_w = (w - total_pw - 28.0).max(110.0);
         r.draw_text(
             title,
             x + 12.0,
@@ -10008,7 +12776,7 @@ impl UiState {
             family,
             12.0 * fscale,
             600,
-            Rgba::new(1.0, 1.0, 1.0, 0.96),
+            Rgba::new(1.0, 1.0, 1.0, 0.95),
             TextAlign::Left,
             crisp,
         );
@@ -10019,44 +12787,54 @@ impl UiState {
             label_w,
             16.0,
             family,
-            11.0 * fscale,
+            10.8 * fscale,
             base_w,
-            Rgba::new(1.0, 1.0, 1.0, 0.65),
+            Rgba::new(1.0, 1.0, 1.0, 0.56),
             TextAlign::Left,
             crisp,
         );
 
-        let mut px = x + w - 10.0 - total_pw;
+        // macOS recessed segmented well behind pills
+        let well_x = x + w - 12.0 - total_pw - 2.0;
+        let well_w = total_pw + 4.0;
+        r.fill_rounded_rect(
+            well_x,
+            y + 10.5,
+            well_w,
+            27.0,
+            8.0,
+            Rgba::new(0.0, 0.0, 0.0, 0.28),
+        );
+        r.draw_rounded_rect(
+            well_x,
+            y + 10.5,
+            well_w,
+            27.0,
+            8.0,
+            0.7,
+            Rgba::new(1.0, 1.0, 1.0, 0.11),
+        );
+
+        let mut px = well_x + 2.0;
         for (i, (lbl, active, act)) in pills.iter().enumerate() {
             let pw = widths[i];
             let pr = RectF {
                 x: px,
-                y: y + 12.0,
+                y: y + 12.5,
                 w: pw,
-                h: 24.0,
+                h: 23.0,
             };
             let hov = pr.contains(self.mouse_x, self.mouse_y);
-            r.fill_rounded_rect(
-                pr.x,
-                pr.y,
-                pr.w,
-                pr.h,
-                12.0,
-                if *active {
-                    Rgba::new(1.0, 1.0, 1.0, 0.24)
-                } else {
-                    Rgba::new(1.0, 1.0, 1.0, if hov { 0.18 } else { 0.10 })
-                },
-            );
             if *active {
-                r.draw_rounded_rect(
+                r.fill_rounded_rect(pr.x, pr.y, pr.w, pr.h, 6.5, accent.with_alpha(0.88));
+            } else if hov {
+                r.fill_rounded_rect(
                     pr.x,
                     pr.y,
                     pr.w,
                     pr.h,
-                    12.0,
-                    1.0,
-                    Rgba::new(1.0, 1.0, 1.0, 0.48),
+                    6.5,
+                    Rgba::new(1.0, 1.0, 1.0, 0.10),
                 );
             }
             r.draw_text(
@@ -10066,13 +12844,9 @@ impl UiState {
                 pr.w,
                 pr.h,
                 family,
-                11.0 * fscale,
-                if *active { 700 } else { 600 },
-                if *active {
-                    accent
-                } else {
-                    Rgba::new(1.0, 1.0, 1.0, 0.82)
-                },
+                10.6 * fscale,
+                if *active { 700 } else { 500 },
+                Rgba::new(1.0, 1.0, 1.0, if *active { 0.99 } else { 0.72 }),
                 TextAlign::Center,
                 crisp,
             );
@@ -10082,9 +12856,9 @@ impl UiState {
                     action: act.clone(),
                 });
             }
-            px += pw + 5.0;
+            px += pw + 3.0;
         }
-        y + h + 8.0
+        y + h + 7.0
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10107,7 +12881,7 @@ impl UiState {
     ) -> f32 {
         let h = 48.0;
         if y + h <= view_y || y >= view_y + view_h {
-            return y + h + 8.0;
+            return y + h + 7.0;
         }
         let card_hov = RectF { x, y, w, h }.contains(self.mouse_x, self.mouse_y);
         r.fill_rounded_rect(
@@ -10115,34 +12889,33 @@ impl UiState {
             y,
             w,
             h,
-            14.0,
-            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.11 } else { 0.08 }),
+            11.0,
+            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.095 } else { 0.06 }),
         );
         r.draw_rounded_rect(
             x,
             y,
             w,
             h,
-            14.0,
+            11.0,
             0.75,
-            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.18 } else { 0.11 }),
+            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.15 } else { 0.10 }),
         );
 
-        // 3 clean presets rendered in their own font: native Segoe Var + embedded Inter & Plus Jakarta Sans (SIL OFL)
         let presets = [
-            ("Segoe Var", "Segoe UI Variable Text"),
             ("Inter", "Inter"),
+            ("Segoe Var", "Segoe UI Variable Text"),
             ("Jakarta", "Plus Jakarta Sans"),
         ];
         let mut widths = [0.0f32; 3];
         let mut total = 0.0f32;
         for (i, (lbl, font_id)) in presets.iter().enumerate() {
-            widths[i] = (r.measure_text_width(lbl, font_id, 11.5 * fscale, 600) + 20.0).max(56.0);
+            widths[i] = (r.measure_text_width(lbl, font_id, 11.0 * fscale, 600) + 18.0).max(54.0);
             total += widths[i];
         }
-        total += 10.0;
+        total += 6.0;
 
-        let label_w = (w - total - 26.0).max(120.0);
+        let label_w = (w - total - 28.0).max(120.0);
         r.draw_text(
             title,
             x + 12.0,
@@ -10152,7 +12925,7 @@ impl UiState {
             family,
             12.0 * fscale,
             600,
-            Rgba::new(1.0, 1.0, 1.0, 0.96),
+            Rgba::new(1.0, 1.0, 1.0, 0.95),
             TextAlign::Left,
             crisp,
         );
@@ -10163,44 +12936,52 @@ impl UiState {
             label_w,
             16.0,
             family,
-            11.0 * fscale,
+            10.8 * fscale,
             base_w,
-            Rgba::new(1.0, 1.0, 1.0, 0.65),
+            Rgba::new(1.0, 1.0, 1.0, 0.56),
             TextAlign::Left,
             crisp,
         );
 
-        let mut px = x + w - 10.0 - total;
+        let well_x = x + w - 12.0 - total - 2.0;
+        r.fill_rounded_rect(
+            well_x,
+            y + 10.5,
+            total + 4.0,
+            27.0,
+            8.0,
+            Rgba::new(0.0, 0.0, 0.0, 0.28),
+        );
+        r.draw_rounded_rect(
+            well_x,
+            y + 10.5,
+            total + 4.0,
+            27.0,
+            8.0,
+            0.7,
+            Rgba::new(1.0, 1.0, 1.0, 0.11),
+        );
+
+        let mut px = well_x + 2.0;
         for (i, (lbl, font_id)) in presets.iter().enumerate() {
             let pr = RectF {
                 x: px,
-                y: y + 12.0,
+                y: y + 12.5,
                 w: widths[i],
-                h: 24.0,
+                h: 23.0,
             };
             let active = cur_font.eq_ignore_ascii_case(font_id);
             let hov = pr.contains(self.mouse_x, self.mouse_y);
-            r.fill_rounded_rect(
-                pr.x,
-                pr.y,
-                pr.w,
-                pr.h,
-                12.0,
-                if active {
-                    Rgba::new(1.0, 1.0, 1.0, 0.24)
-                } else {
-                    Rgba::new(1.0, 1.0, 1.0, if hov { 0.18 } else { 0.10 })
-                },
-            );
             if active {
-                r.draw_rounded_rect(
+                r.fill_rounded_rect(pr.x, pr.y, pr.w, pr.h, 6.5, accent.with_alpha(0.88));
+            } else if hov {
+                r.fill_rounded_rect(
                     pr.x,
                     pr.y,
                     pr.w,
                     pr.h,
-                    12.0,
-                    1.0,
-                    Rgba::new(1.0, 1.0, 1.0, 0.48),
+                    6.5,
+                    Rgba::new(1.0, 1.0, 1.0, 0.10),
                 );
             }
             r.draw_text(
@@ -10210,13 +12991,9 @@ impl UiState {
                 pr.w,
                 pr.h,
                 font_id,
-                11.5 * fscale,
-                if active { 700 } else { 600 },
-                if active {
-                    accent
-                } else {
-                    Rgba::new(1.0, 1.0, 1.0, 0.86)
-                },
+                11.0 * fscale,
+                if active { 700 } else { 500 },
+                Rgba::new(1.0, 1.0, 1.0, if active { 0.99 } else { 0.74 }),
                 TextAlign::Center,
                 crisp,
             );
@@ -10226,10 +13003,10 @@ impl UiState {
                     action: WidgetAction::SetFontFamily(font_id),
                 });
             }
-            px += widths[i] + 5.0;
+            px += widths[i] + 3.0;
         }
 
-        y + h + 8.0
+        y + h + 7.0
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10257,7 +13034,7 @@ impl UiState {
     ) -> f32 {
         let h = 48.0;
         if y + h <= view_y || y >= view_y + view_h {
-            return y + h + 8.0;
+            return y + h + 7.0;
         }
         let card_hov = RectF { x, y, w, h }.contains(self.mouse_x, self.mouse_y);
         r.fill_rounded_rect(
@@ -10265,17 +13042,17 @@ impl UiState {
             y,
             w,
             h,
-            14.0,
-            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.11 } else { 0.08 }),
+            11.0,
+            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.095 } else { 0.06 }),
         );
         r.draw_rounded_rect(
             x,
             y,
             w,
             h,
-            14.0,
+            11.0,
             0.75,
-            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.18 } else { 0.11 }),
+            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.15 } else { 0.10 }),
         );
         r.draw_text(
             title,
@@ -10286,7 +13063,7 @@ impl UiState {
             family,
             12.0 * fscale,
             600,
-            Rgba::new(1.0, 1.0, 1.0, 0.96),
+            Rgba::new(1.0, 1.0, 1.0, 0.95),
             TextAlign::Left,
             crisp,
         );
@@ -10297,9 +13074,9 @@ impl UiState {
             w - 208.0,
             16.0,
             family,
-            11.0 * fscale,
+            10.8 * fscale,
             base_w,
-            Rgba::new(1.0, 1.0, 1.0, 0.65),
+            Rgba::new(1.0, 1.0, 1.0, 0.56),
             TextAlign::Left,
             crisp,
         );
@@ -10341,7 +13118,7 @@ impl UiState {
             crisp,
         );
 
-        y + h + 8.0
+        y + h + 7.0
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10374,17 +13151,17 @@ impl UiState {
             y,
             w,
             h,
-            14.0,
-            Rgba::new(1.0, 1.0, 1.0, if row_hov { 0.11 } else { 0.08 }),
+            11.0,
+            Rgba::new(1.0, 1.0, 1.0, if row_hov { 0.095 } else { 0.06 }),
         );
         r.draw_rounded_rect(
             x,
             y,
             w,
             h,
-            14.0,
+            11.0,
             0.75,
-            Rgba::new(1.0, 1.0, 1.0, if row_hov { 0.18 } else { 0.11 }),
+            Rgba::new(1.0, 1.0, 1.0, if row_hov { 0.15 } else { 0.10 }),
         );
         r.draw_text(
             title,
@@ -10395,7 +13172,7 @@ impl UiState {
             family,
             12.0 * fscale,
             600,
-            Rgba::new(1.0, 1.0, 1.0, 0.96),
+            Rgba::new(1.0, 1.0, 1.0, 0.95),
             TextAlign::Left,
             crisp,
         );
@@ -10406,9 +13183,9 @@ impl UiState {
             w - 68.0,
             16.0,
             family,
-            11.0 * fscale,
+            10.8 * fscale,
             base_w,
-            Rgba::new(1.0, 1.0, 1.0, 0.65),
+            Rgba::new(1.0, 1.0, 1.0, 0.56),
             TextAlign::Left,
             crisp,
         );
@@ -10420,7 +13197,7 @@ impl UiState {
             h: 22.0,
         };
 
-        // Smooth animated toggle knob travel (0.0 = OFF .. 1.0 = ON)
+        // Smooth animated macOS Switch knob travel (0.0 = OFF .. 1.0 = ON)
         let tid: u32 = {
             let mut h_val = 2166136261u32;
             for b in title.bytes() {
@@ -10445,11 +13222,12 @@ impl UiState {
             settled
         };
 
+        let on_col = accent;
         let track_col = Rgba::new(
-            1.0 + (accent.r - 1.0) * anim_t,
-            1.0 + (accent.g - 1.0) * anim_t,
-            1.0 + (accent.b - 1.0) * anim_t,
-            0.20 + (0.95 - 0.20) * anim_t,
+            1.0 + (on_col.r - 1.0) * anim_t,
+            1.0 + (on_col.g - 1.0) * anim_t,
+            1.0 + (on_col.b - 1.0) * anim_t,
+            0.18 + (0.94 - 0.18) * anim_t,
         );
         r.fill_rounded_rect(sw.x, sw.y, sw.w, sw.h, 11.0, track_col);
         r.draw_rounded_rect(
@@ -10459,17 +13237,103 @@ impl UiState {
             sw.h,
             11.0,
             0.75,
-            Rgba::new(1.0, 1.0, 1.0, 0.16 + 0.20 * anim_t),
+            Rgba::new(1.0, 1.0, 1.0, 0.12 + 0.16 * anim_t),
         );
         let knob_x = sw.x + 11.0 + 16.0 * anim_t;
-        // Subtle shadow + crisp white knob
-        r.fill_circle(knob_x, sw.y + 12.0, 8.6, Rgba::new(0.0, 0.0, 0.0, 0.20));
+        r.fill_circle(knob_x, sw.y + 11.8, 8.6, Rgba::new(0.0, 0.0, 0.0, 0.24));
         r.fill_circle(knob_x, sw.y + 11.0, 8.5, Rgba::new(1.0, 1.0, 1.0, 0.99));
 
         if sw.y + sw.h > view_y && sw.y < view_y + view_h {
             self.widgets.push(HitItem { rect: sw, action });
         }
-        y + h + 8.0
+        y + h + 7.0
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_text_input_box(
+        &mut self,
+        r: &mut NativeRenderer,
+        rect: RectF,
+        field: FieldId,
+        placeholder: &str,
+        accent: Rgba,
+        family: &str,
+        fscale: f32,
+        crisp: bool,
+    ) {
+        let focused = self.focused_field == Some(field);
+        let hov = rect.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            8.0,
+            if focused {
+                Rgba::new(0.0, 0.0, 0.0, 0.42)
+            } else {
+                Rgba::new(0.0, 0.0, 0.0, if hov { 0.34 } else { 0.26 })
+            },
+        );
+        r.draw_rounded_rect(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            8.0,
+            if focused { 1.3 } else { 0.8 },
+            if focused {
+                accent.with_alpha(0.92)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, if hov { 0.24 } else { 0.16 })
+            },
+        );
+
+        let raw_text = if focused {
+            self.edit_buffer.clone()
+        } else {
+            self.read_field_text(field)
+        };
+        let is_placeholder = !focused && raw_text.trim().is_empty();
+        let display_text = if focused {
+            let blink = (SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                / 500)
+                .is_multiple_of(2);
+            if blink {
+                format!("{}|", raw_text)
+            } else {
+                raw_text
+            }
+        } else if is_placeholder {
+            placeholder.to_string()
+        } else {
+            raw_text
+        };
+
+        r.draw_text(
+            &display_text,
+            rect.x + 8.0,
+            rect.y,
+            (rect.w - 16.0).max(16.0),
+            rect.h,
+            family,
+            11.0 * fscale,
+            if is_placeholder { 400 } else { 500 },
+            if is_placeholder {
+                Rgba::new(1.0, 1.0, 1.0, 0.36)
+            } else {
+                Rgba::new(1.0, 1.0, 1.0, 0.96)
+            },
+            TextAlign::Left,
+            crisp,
+        );
+        self.widgets.push(HitItem {
+            rect,
+            action: WidgetAction::FocusField(field),
+        });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -10493,11 +13357,11 @@ impl UiState {
             rect.y,
             rect.w,
             rect.h,
-            8.0,
+            7.5,
             if focused {
-                accent.with_alpha(0.18)
+                Rgba::new(0.0, 0.0, 0.0, 0.42)
             } else {
-                Rgba::new(1.0, 1.0, 1.0, if hov { 0.16 } else { 0.11 })
+                Rgba::new(0.0, 0.0, 0.0, if hov { 0.32 } else { 0.24 })
             },
         );
         r.draw_rounded_rect(
@@ -10505,12 +13369,12 @@ impl UiState {
             rect.y,
             rect.w,
             rect.h,
-            8.0,
-            1.0,
+            7.5,
+            if focused { 1.25 } else { 0.8 },
             if focused {
-                accent.with_alpha(0.9)
+                accent.with_alpha(0.92)
             } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.22)
+                Rgba::new(1.0, 1.0, 1.0, 0.18)
             },
         );
 
@@ -10538,9 +13402,9 @@ impl UiState {
             (rect.w - 16.0 - unit_w).max(10.0),
             rect.h,
             family,
-            12.0 * fscale,
+            11.8 * fscale,
             600,
-            Rgba::new(1.0, 1.0, 1.0, 0.98),
+            Rgba::new(1.0, 1.0, 1.0, 0.96),
             TextAlign::Right,
             crisp,
         );
@@ -10552,9 +13416,9 @@ impl UiState {
                 unit_w,
                 rect.h,
                 family,
-                10.5 * fscale,
+                10.2 * fscale,
                 600,
-                Rgba::new(1.0, 1.0, 1.0, 0.56),
+                Rgba::new(1.0, 1.0, 1.0, 0.52),
                 TextAlign::Right,
                 crisp,
             );
@@ -10569,34 +13433,89 @@ impl UiState {
     }
 }
 
+/// Clean macOS System Settings slider (slim 4px rail + crisp white knob, no neon glow).
 fn draw_slider(r: &NativeRenderer, rect: RectF, ratio: f32, accent: Rgba) {
     let mid_y = rect.y + rect.h * 0.5;
-    let rail_h = 5.0;
+    let rail_h = 4.0;
     r.fill_rounded_rect(
         rect.x,
         mid_y - rail_h * 0.5,
         rect.w,
         rail_h,
-        2.5,
-        Rgba::new(1.0, 1.0, 1.0, 0.18),
+        2.0,
+        Rgba::new(1.0, 1.0, 1.0, 0.16),
     );
     let fill_w = (rect.w * ratio.clamp(0.0, 1.0)).max(0.0);
     if fill_w > 1.0 {
-        // Subtle ambient glow + vibrant filled rail
+        r.fill_rounded_rect(rect.x, mid_y - rail_h * 0.5, fill_w, rail_h, 2.0, accent);
+    }
+    let thumb_x = (rect.x + fill_w).clamp(rect.x + 5.5, rect.x + rect.w - 5.5);
+    r.fill_circle(thumb_x, mid_y + 0.9, 6.2, Rgba::new(0.0, 0.0, 0.0, 0.30));
+    r.fill_circle(thumb_x, mid_y, 6.0, Rgba::new(1.0, 1.0, 1.0, 0.99));
+}
+
+/// Authentic macOS Control Center thick capsule slider (frosted dark well + pure white fill + circular knob).
+fn draw_macos_control_slider(r: &NativeRenderer, rect: RectF, ratio: f32, muted: bool) {
+    let track_h = (rect.h - 4.0).clamp(12.0, 18.0);
+    let track_y = rect.y + (rect.h - track_h) * 0.5;
+    let rad = track_h * 0.5;
+    // Recessed translucent track well
+    r.fill_rounded_rect(
+        rect.x,
+        track_y,
+        rect.w,
+        track_h,
+        rad,
+        Rgba::new(1.0, 1.0, 1.0, 0.14),
+    );
+    r.draw_rounded_rect(
+        rect.x,
+        track_y,
+        rect.w,
+        track_h,
+        rad,
+        0.7,
+        Rgba::new(1.0, 1.0, 1.0, 0.16),
+    );
+
+    let clamped = if muted { 0.0 } else { ratio.clamp(0.0, 1.0) };
+    let fill_w = (rect.w * clamped).max(if clamped > 0.005 { track_h } else { 0.0 });
+    if fill_w >= track_h {
         r.fill_rounded_rect(
             rect.x,
-            mid_y - rail_h * 0.5 - 1.2,
-            fill_w,
-            rail_h + 2.4,
-            3.5,
-            accent.with_alpha(0.24),
+            track_y,
+            fill_w.min(rect.w),
+            track_h,
+            rad,
+            Rgba::new(1.0, 1.0, 1.0, 0.92),
         );
-        r.fill_rounded_rect(rect.x, mid_y - rail_h * 0.5, fill_w, rail_h, 2.5, accent);
+        // Subtle tactile knob ring at leading edge
+        let knob_cx = (rect.x + fill_w - rad).clamp(rect.x + rad, rect.x + rect.w - rad);
+        r.fill_circle(
+            knob_cx,
+            track_y + rad,
+            rad - 1.2,
+            Rgba::new(1.0, 1.0, 1.0, 0.99),
+        );
+        r.draw_rounded_rect(
+            knob_cx - (rad - 1.2),
+            track_y + 1.2,
+            (rad - 1.2) * 2.0,
+            (rad - 1.2) * 2.0,
+            rad - 1.2,
+            0.7,
+            Rgba::new(0.0, 0.0, 0.0, 0.14),
+        );
+    } else {
+        // Muted / 0% resting knob at left end
+        let knob_cx = rect.x + rad;
+        r.fill_circle(
+            knob_cx,
+            track_y + rad,
+            rad - 1.4,
+            Rgba::new(1.0, 1.0, 1.0, if muted { 0.45 } else { 0.80 }),
+        );
     }
-    let thumb_x = rect.x + fill_w;
-    r.fill_circle(thumb_x, mid_y, 9.0, accent.with_alpha(0.20));
-    r.fill_circle(thumb_x, mid_y + 0.8, 6.4, Rgba::new(0.0, 0.0, 0.0, 0.24));
-    r.fill_circle(thumb_x, mid_y, 6.2, Rgba::new(1.0, 1.0, 1.0, 0.99));
 }
 
 fn draw_wavy_progress(
@@ -10802,12 +13721,6 @@ fn draw_gear_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
         let y2 = cy + ang.sin() * 6.5;
         r.draw_line(x1, y1, x2, y2, 1.5, color);
     }
-}
-
-fn draw_back_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
-    r.draw_line(cx + 4.0, cy, cx - 4.0, cy, 1.7, color);
-    r.draw_line(cx - 4.0, cy, cx - 0.5, cy - 3.8, 1.7, color);
-    r.draw_line(cx - 4.0, cy, cx - 0.5, cy + 3.8, 1.7, color);
 }
 
 fn draw_close_icon(r: &NativeRenderer, cx: f32, cy: f32, color: Rgba) {
@@ -11713,6 +14626,8 @@ mod tests {
                 is_default: true,
                 is_headphone: false,
                 is_bluetooth: false,
+                volume: 70,
+                muted: false,
             },
             AudioDevice {
                 id: "bt".to_string(),
@@ -11720,6 +14635,8 @@ mod tests {
                 is_default: false,
                 is_headphone: true,
                 is_bluetooth: true,
+                volume: 55,
+                muted: false,
             },
         ];
         assert!((ui.effective_lyrics_offset() - (-0.1)).abs() < 1e-4);
@@ -11827,10 +14744,15 @@ mod tests {
             Some(UiEffect::AdjustVolume(4))
         ));
 
-        // Expanded Island -> wheel down cycles Media -> Display -> Ime -> Focus -> Shelf -> Perf -> Media
+        // Expanded Island -> wheel down cycles Media -> Audio -> Shortcuts -> Display -> Ime -> Focus -> Shelf -> Perf -> Media
         ui.expanded = true;
         assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
         assert!(!ui.wants_live_sys_stats());
+        let fx_audio = ui.on_wheel(-120);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Audio);
+        assert!(matches!(fx_audio.first(), Some(UiEffect::RefreshAudioAll)));
+        assert!(ui.on_wheel(-120).is_empty());
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Shortcuts);
         let fx_disp = ui.on_wheel(-120);
         assert_eq!(ui.expanded_panel, ExpandedPanel::Display);
         assert!(matches!(fx_disp.first(), Some(UiEffect::RefreshMonitors)));

@@ -926,90 +926,89 @@ impl NativeRenderer {
             )
         };
 
-        // Harmonized dominant album-art color palette (when playing with Ambient Glow ON),
-        // or signature cool-blue Liquid Glass default when idle/Studio.
+        // Harmonized album-art tint (when Ambient Artwork Tint is active) or authentic
+        // macOS Sequoia/Tahoe dark obsidian/graphite vibrancy (neutral charcoal, zero dated cyan cast).
         let wt_rgb = art_tint.map(|c| (c.r, c.g, c.b));
-        let studio_floor = if is_studio { 0.05 } else { 0.0 };
+        let studio_floor = if is_studio { 0.14 } else { 0.0 };
         let is_liquid = preset_id == 0;
-        let boost = if is_liquid { 1.35 } else { 1.0 };
 
         let (c_top, c_mid, c_bot) = match preset_id {
             1 => {
-                // Frosted
-                let a_top = (alpha * 0.62 + 0.14 + studio_floor).min(0.88);
-                let a_mid = (alpha * 0.68 + 0.16 + studio_floor).min(0.90);
-                let a_bot = (alpha * 0.72 + 0.18 + studio_floor).min(0.92);
+                // Frosted (macOS Control Center thick frosted dark material)
+                let a_top = (alpha * 0.66 + 0.18 + studio_floor).min(0.92);
+                let a_mid = (alpha * 0.72 + 0.20 + studio_floor).min(0.94);
+                let a_bot = (alpha * 0.76 + 0.22 + studio_floor).min(0.95);
                 if let Some(w) = wt_rgb {
                     (
-                        mix_rgb((0.16, 0.20, 0.27), w, 0.48, a_top),
-                        mix_rgb((0.09, 0.12, 0.18), w, 0.40, a_mid),
-                        mix_rgb((0.06, 0.08, 0.12), w, 0.32, a_bot),
+                        mix_rgb((0.17, 0.17, 0.19), w, 0.26, a_top),
+                        mix_rgb((0.12, 0.12, 0.14), w, 0.22, a_mid),
+                        mix_rgb((0.09, 0.09, 0.11), w, 0.18, a_bot),
                     )
                 } else {
                     (
-                        Rgba::u8(48, 60, 80, a_top),
-                        Rgba::u8(28, 36, 52, a_mid),
-                        Rgba::u8(20, 26, 38, a_bot),
+                        Rgba::u8(44, 44, 48, a_top),
+                        Rgba::u8(30, 30, 34, a_mid),
+                        Rgba::u8(22, 22, 26, a_bot),
                     )
                 }
             }
             2 => {
-                // Smoked
-                let a_top = (alpha * 0.76 + 0.28).min(0.95);
-                let a_mid = (alpha * 0.82 + 0.30).min(0.96);
-                let a_bot = (alpha * 0.86 + 0.32).min(0.97);
+                // Graphite / Smoked (macOS Deep Obsidian HUD)
+                let a_top = (alpha * 0.78 + 0.26).min(0.96);
+                let a_mid = (alpha * 0.84 + 0.28).min(0.97);
+                let a_bot = (alpha * 0.88 + 0.28).min(0.98);
                 if let Some(w) = wt_rgb {
                     (
-                        mix_rgb((0.06, 0.07, 0.10), w, 0.24, a_top),
-                        mix_rgb((0.035, 0.04, 0.065), w, 0.18, a_mid),
-                        mix_rgb((0.02, 0.025, 0.04), w, 0.14, a_bot),
+                        mix_rgb((0.09, 0.09, 0.10), w, 0.16, a_top),
+                        mix_rgb((0.06, 0.06, 0.07), w, 0.12, a_mid),
+                        mix_rgb((0.04, 0.04, 0.05), w, 0.10, a_bot),
                     )
                 } else {
                     (
-                        Rgba::u8(16, 18, 26, a_top),
-                        Rgba::u8(9, 11, 17, a_mid),
-                        Rgba::u8(5, 7, 11, a_bot),
+                        Rgba::u8(24, 24, 27, a_top),
+                        Rgba::u8(16, 16, 19, a_mid),
+                        Rgba::u8(11, 11, 14, a_bot),
                     )
                 }
             }
             3 => {
-                // Crystal
-                let a_top = (alpha * 0.22 + studio_floor * 0.6).clamp(0.05, 0.34);
-                let a_mid = (alpha * 0.30 + studio_floor).clamp(0.08, 0.48);
-                let a_bot = (alpha * 0.24 + studio_floor * 0.6).clamp(0.06, 0.36);
+                // Clear / Crystal (macOS Tahoe clear translucent glass)
+                let a_top = (alpha * 0.28 + studio_floor * 0.7).clamp(0.10, 0.48);
+                let a_mid = (alpha * 0.36 + studio_floor).clamp(0.14, 0.58);
+                let a_bot = (alpha * 0.30 + studio_floor * 0.7).clamp(0.11, 0.50);
                 if let Some(w) = wt_rgb {
                     (
-                        mix_rgb((1.0, 1.0, 1.0), w, 0.56, a_top),
-                        mix_rgb((0.08, 0.12, 0.18), w, 0.46, a_mid),
-                        mix_rgb((0.92, 0.96, 1.0), w, 0.60, a_bot),
+                        mix_rgb((0.24, 0.24, 0.27), w, 0.30, a_top),
+                        mix_rgb((0.11, 0.11, 0.13), w, 0.24, a_mid),
+                        mix_rgb((0.18, 0.18, 0.21), w, 0.26, a_bot),
                     )
                 } else {
                     (
-                        Rgba::u8(190, 224, 255, a_top),
-                        Rgba::u8(24, 38, 60, a_mid),
-                        Rgba::u8(160, 220, 255, a_bot),
+                        Rgba::u8(54, 54, 60, a_top),
+                        Rgba::u8(24, 24, 28, a_mid),
+                        Rgba::u8(38, 38, 44, a_bot),
                     )
                 }
             }
             _ => {
-                // Liquid (default flagship glass)
+                // Vibrancy (Default flagship macOS Dark Popover / HUD material)
                 let t = ((alpha - 0.20) / 0.68).clamp(0.0, 1.0);
                 let mid_a = if has_live_blur {
-                    (0.10 + t * 0.44 + studio_floor).clamp(0.10, 0.62)
+                    (0.36 + t * 0.42 + studio_floor).clamp(0.34, 0.86)
                 } else {
-                    (0.32 + t * 0.48 + studio_floor).clamp(0.32, 0.86)
+                    (0.68 + t * 0.26 + studio_floor).clamp(0.66, 0.94)
                 };
                 if let Some(w) = wt_rgb {
                     (
-                        mix_rgb((1.0, 1.0, 1.0), w, 0.54, (mid_a * 0.52).clamp(0.07, 0.36)),
-                        mix_rgb((0.05, 0.07, 0.11), w, 0.38, mid_a),
-                        mix_rgb((0.94, 0.97, 1.0), w, 0.60, (mid_a * 0.54).clamp(0.08, 0.38)),
+                        mix_rgb((0.18, 0.18, 0.20), w, 0.24, (mid_a * 0.88).clamp(0.28, 0.84)),
+                        mix_rgb((0.10, 0.10, 0.12), w, 0.18, mid_a),
+                        mix_rgb((0.07, 0.07, 0.09), w, 0.15, (mid_a * 0.96).clamp(0.32, 0.88)),
                     )
                 } else {
                     (
-                        Rgba::u8(185, 224, 255, (mid_a * 0.46).clamp(0.06, 0.32)),
-                        Rgba::u8(14, 22, 36, mid_a),
-                        Rgba::u8(145, 212, 255, (mid_a * 0.50).clamp(0.07, 0.34)),
+                        Rgba::u8(42, 42, 46, (mid_a * 0.88).clamp(0.28, 0.84)),
+                        Rgba::u8(24, 24, 28, mid_a),
+                        Rgba::u8(18, 18, 22, (mid_a * 0.96).clamp(0.32, 0.88)),
                     )
                 }
             }
@@ -1017,92 +1016,51 @@ impl NativeRenderer {
 
         let base = self.make_linear_brush(&[
             D2D1_GRADIENT_STOP { position: 0.0, color: c_top.to_d2d() },
-            D2D1_GRADIENT_STOP { position: if is_liquid { 0.42 } else { 0.55 }, color: c_mid.to_d2d() },
+            D2D1_GRADIENT_STOP { position: 0.45, color: c_mid.to_d2d() },
             D2D1_GRADIENT_STOP { position: 1.0, color: c_bot.to_d2d() },
         ]);
 
-        let scrim_top = if is_liquid || preset_id == 3 { 0.08 } else { 0.22 };
-        let scrim_bot = if is_liquid || preset_id == 3 { 0.22 } else { 0.44 };
+        let scrim_top = if is_liquid || preset_id == 3 { 0.16 } else { 0.26 };
+        let scrim_bot = if is_liquid || preset_id == 3 { 0.34 } else { 0.48 };
         let scrim = self.make_linear_brush(&[
-            D2D1_GRADIENT_STOP { position: 0.0, color: Rgba::u8(8, 12, 22, scrim_top).to_d2d() },
-            D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::u8(6, 10, 18, scrim_bot).to_d2d() },
+            D2D1_GRADIENT_STOP { position: 0.0, color: Rgba::u8(10, 10, 12, scrim_top).to_d2d() },
+            D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::u8(6, 6, 8, scrim_bot).to_d2d() },
         ]);
 
         let (sheen, caustic, cap_fresnel, inner_bevel, rim) = if spec > 0.02 {
-            let sheen_mid = if let Some(w) = wt_rgb {
-                mix_rgb((1.0, 1.0, 1.0), w, 0.45, (0.11 * spec * boost).min(0.20))
-            } else {
-                Rgba::u8(175, 228, 255, (0.09 * spec * boost).min(0.18))
-            };
+            // Subtle neutral macOS top glass refraction (never garish neon)
             let s = self.make_radial_brush(&[
-                D2D1_GRADIENT_STOP { position: 0.0, color: Rgba::new(1.0, 1.0, 1.0, (0.28 * spec * boost).min(0.46)).to_d2d() },
-                D2D1_GRADIENT_STOP { position: 0.42, color: sheen_mid.to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.0, color: Rgba::new(1.0, 1.0, 1.0, (0.14 * spec).min(0.18)).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.48, color: Rgba::new(1.0, 1.0, 1.0, (0.04 * spec).min(0.06)).to_d2d() },
                 D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::new(1.0, 1.0, 1.0, 0.0).to_d2d() },
             ]);
             let (ca, cf, ib) = if is_liquid || preset_id == 3 {
-                let (ca0, ca1, cf0, cf1, ib_mid, ib_bot) = if let Some(w) = wt_rgb {
-                    (
-                        mix_rgb((1.0, 1.0, 1.0), w, 0.42, (0.34 * spec).min(0.42)),
-                        mix_rgb((1.0, 1.0, 1.0), w, 0.58, (0.12 * spec).min(0.16)),
-                        mix_rgb((1.0, 1.0, 1.0), w, 0.34, (0.28 * spec).min(0.34)),
-                        mix_rgb((1.0, 1.0, 1.0), w, 0.52, (0.08 * spec).min(0.12)),
-                        mix_rgb((0.05, 0.08, 0.14), w, 0.25, 0.14 * spec),
-                        mix_rgb((1.0, 1.0, 1.0), w, 0.44, 0.36 * spec),
-                    )
+                let ca0 = if let Some(w) = wt_rgb {
+                    mix_rgb((1.0, 1.0, 1.0), w, 0.36, (0.10 * spec).min(0.14))
                 } else {
-                    (
-                        Rgba::u8(215, 244, 255, (0.32 * spec).min(0.38)),
-                        Rgba::u8(150, 218, 255, (0.10 * spec).min(0.14)),
-                        Rgba::u8(230, 246, 255, (0.28 * spec).min(0.32)),
-                        Rgba::u8(165, 224, 255, (0.07 * spec).min(0.10)),
-                        Rgba::u8(12, 22, 38, 0.14 * spec),
-                        Rgba::u8(210, 240, 255, 0.34 * spec),
-                    )
+                    Rgba::new(1.0, 1.0, 1.0, (0.07 * spec).min(0.10))
                 };
                 (
                     self.make_radial_brush(&[
                         D2D1_GRADIENT_STOP { position: 0.0, color: ca0.to_d2d() },
-                        D2D1_GRADIENT_STOP { position: 0.50, color: ca1.to_d2d() },
                         D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::new(1.0, 1.0, 1.0, 0.0).to_d2d() },
                     ]),
-                    self.make_radial_brush(&[
-                        D2D1_GRADIENT_STOP { position: 0.0, color: cf0.to_d2d() },
-                        D2D1_GRADIENT_STOP { position: 0.55, color: cf1.to_d2d() },
-                        D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::new(1.0, 1.0, 1.0, 0.0).to_d2d() },
-                    ]),
+                    None,
                     self.make_linear_brush(&[
-                        D2D1_GRADIENT_STOP { position: 0.0, color: Rgba::new(1.0, 1.0, 1.0, 0.28 * spec).to_d2d() },
-                        D2D1_GRADIENT_STOP { position: 0.5, color: ib_mid.to_d2d() },
-                        D2D1_GRADIENT_STOP { position: 1.0, color: ib_bot.to_d2d() },
+                        D2D1_GRADIENT_STOP { position: 0.0, color: Rgba::new(1.0, 1.0, 1.0, 0.22 * spec).to_d2d() },
+                        D2D1_GRADIENT_STOP { position: 0.25, color: Rgba::new(1.0, 1.0, 1.0, 0.04 * spec).to_d2d() },
+                        D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::new(1.0, 1.0, 1.0, 0.08 * spec).to_d2d() },
                     ]),
                 )
             } else {
                 (None, None, None)
             };
-            let (rim1, rim3, rim4) = if let Some(w) = wt_rgb {
-                let comp = (
-                    (w.0 * 0.65 + w.2 * 0.35).clamp(0.0, 1.0),
-                    (w.1 * 0.85 + 0.15).clamp(0.0, 1.0),
-                    (w.2 * 0.65 + w.0 * 0.35).clamp(0.0, 1.0),
-                );
-                (
-                    mix_rgb((1.0, 1.0, 1.0), w, 0.54, (0.42 * spec * boost).min(0.62)),
-                    mix_rgb((1.0, 1.0, 1.0), comp, 0.42, (0.28 * spec * boost).min(0.44)),
-                    mix_rgb((1.0, 1.0, 1.0), w, 0.38, (0.72 * spec * boost).min(0.90)),
-                )
-            } else {
-                (
-                    Rgba::u8(168, 232, 255, (0.36 * spec * boost).min(0.55)),
-                    Rgba::u8(255, 218, 200, (0.26 * spec * boost).min(0.40)),
-                    Rgba::u8(226, 246, 255, (0.68 * spec * boost).min(0.88)),
-                )
-            };
+            // Signature Apple macOS 1px hairline border: crisp neutral top catch-light fading into subtle edge
             let rm = self.make_linear_brush(&[
-                D2D1_GRADIENT_STOP { position: 0.0, color: Rgba::new(1.0, 1.0, 1.0, (0.78 * spec * boost).min(0.95)).to_d2d() },
-                D2D1_GRADIENT_STOP { position: 0.28, color: rim1.to_d2d() },
-                D2D1_GRADIENT_STOP { position: 0.54, color: Rgba::new(1.0, 1.0, 1.0, (0.14 * spec).min(0.22)).to_d2d() },
-                D2D1_GRADIENT_STOP { position: 0.78, color: rim3.to_d2d() },
-                D2D1_GRADIENT_STOP { position: 1.0, color: rim4.to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.0, color: Rgba::new(1.0, 1.0, 1.0, (0.34 * spec).min(0.42)).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.35, color: Rgba::new(1.0, 1.0, 1.0, (0.16 * spec).min(0.22)).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.72, color: Rgba::new(1.0, 1.0, 1.0, (0.10 * spec).min(0.14)).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::new(1.0, 1.0, 1.0, (0.20 * spec).min(0.26)).to_d2d() },
             ]);
             (s, ca, cf, ib, rm)
         } else {
@@ -1293,28 +1251,26 @@ impl NativeRenderer {
                     self.dc.DrawRoundedRectangle(&inner_rr, brush, 1.6, None);
                 }
 
-                if is_liquid {
-                    let outer_rr = D2D1_ROUNDED_RECT {
-                        rect: D2D_RECT_F {
-                            left: x - 0.5,
-                            top: y - 0.5,
-                            right: x + w + 0.5,
-                            bottom: y + h + 0.5,
-                        },
-                        radiusX: rad + 0.5,
-                        radiusY: rad + 0.5,
-                    };
-                    self.set_brush(Rgba::u8(8, 16, 30, 0.30));
-                    self.dc.DrawRoundedRectangle(&outer_rr, &self.brush, 1.0, None);
-                }
+                let outer_rr = D2D1_ROUNDED_RECT {
+                    rect: D2D_RECT_F {
+                        left: x - 0.5,
+                        top: y - 0.5,
+                        right: x + w + 0.5,
+                        bottom: y + h + 0.5,
+                    },
+                    radiusX: rad + 0.5,
+                    radiusY: rad + 0.5,
+                };
+                self.set_brush(Rgba::u8(0, 0, 0, 0.46));
+                self.dc.DrawRoundedRectangle(&outer_rr, &self.brush, 1.0, None);
 
                 if let Some(ref brush) = cache.rim {
                     brush.SetStartPoint(D2D_POINT_2F { x, y });
-                    brush.SetEndPoint(D2D_POINT_2F { x: x + w, y: y + h });
+                    brush.SetEndPoint(D2D_POINT_2F { x, y: y + h });
                     self.dc.DrawRoundedRectangle(
                         &rr,
                         brush,
-                        if is_liquid { 1.35 } else { 1.15 },
+                        1.0,
                         None,
                     );
                 }
@@ -1678,40 +1634,39 @@ impl NativeRenderer {
             hovered,
             active,
             primary,
-            accent_rgb: 0,
+            accent_rgb: if active { accent.rgb_key() } else { 0 },
         };
 
         if !self.btn_brushes.contains_key(&key) {
             if self.btn_brushes.len() > 32 {
                 self.btn_brushes.clear();
             }
-            let _ = accent;
             let (top_col, mid_col, bot_col, rim_top, rim_bot) = if primary {
-                let h: f32 = if hovered { 0.09 } else { 0.0 };
+                let h: f32 = if hovered { 0.08 } else { 0.0 };
                 (
-                    Rgba::new(1.0, 1.0, 1.0, (0.38f32 + h).min(0.55)),
-                    Rgba::new(1.0, 1.0, 1.0, 0.22 + h * 0.6),
+                    Rgba::new(1.0, 1.0, 1.0, (0.26f32 + h).min(0.42)),
+                    Rgba::new(1.0, 1.0, 1.0, 0.18 + h * 0.6),
                     Rgba::new(1.0, 1.0, 1.0, 0.14 + h * 0.5),
-                    Rgba::new(1.0, 1.0, 1.0, if hovered { 0.82 } else { 0.68 }),
-                    Rgba::new(1.0, 1.0, 1.0, 0.22),
+                    Rgba::new(1.0, 1.0, 1.0, if hovered { 0.48 } else { 0.34 }),
+                    Rgba::new(1.0, 1.0, 1.0, 0.10),
                 )
             } else if active {
                 let h = if hovered { 0.08 } else { 0.0 };
                 (
-                    Rgba::new(1.0, 1.0, 1.0, 0.30 + h),
-                    Rgba::new(1.0, 1.0, 1.0, 0.18 + h * 0.7),
-                    Rgba::new(1.0, 1.0, 1.0, 0.11 + h * 0.5),
-                    Rgba::new(1.0, 1.0, 1.0, if hovered { 0.68 } else { 0.56 }),
-                    Rgba::new(1.0, 1.0, 1.0, 0.20),
+                    accent.with_alpha(0.32 + h),
+                    accent.with_alpha(0.24 + h * 0.6),
+                    accent.with_alpha(0.18 + h * 0.5),
+                    accent.with_alpha(if hovered { 0.72 } else { 0.55 }),
+                    accent.with_alpha(0.22),
                 )
             } else {
-                let h = if hovered { 0.11 } else { 0.0 };
+                let h = if hovered { 0.09 } else { 0.0 };
                 (
-                    Rgba::new(1.0, 1.0, 1.0, 0.22 + h),
-                    Rgba::new(1.0, 1.0, 1.0, 0.11 + h * 0.7),
+                    Rgba::new(1.0, 1.0, 1.0, 0.12 + h),
+                    Rgba::new(1.0, 1.0, 1.0, 0.08 + h * 0.7),
                     Rgba::new(1.0, 1.0, 1.0, 0.06 + h * 0.5),
-                    Rgba::new(1.0, 1.0, 1.0, if hovered { 0.52 } else { 0.34 }),
-                    Rgba::new(1.0, 1.0, 1.0, 0.10),
+                    Rgba::new(1.0, 1.0, 1.0, if hovered { 0.30 } else { 0.16 }),
+                    Rgba::new(1.0, 1.0, 1.0, 0.06),
                 )
             };
 
@@ -1722,10 +1677,10 @@ impl NativeRenderer {
             ]);
             let rim_b = self.make_linear_brush(&[
                 D2D1_GRADIENT_STOP { position: 0.0, color: rim_top.to_d2d() },
-                D2D1_GRADIENT_STOP { position: 0.52, color: rim_bot.to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.55, color: rim_bot.to_d2d() },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
-                    color: Rgba::new(1.0, 1.0, 1.0, if primary { 0.38 } else { 0.22 }).to_d2d(),
+                    color: Rgba::new(1.0, 1.0, 1.0, if primary { 0.22 } else { 0.10 }).to_d2d(),
                 },
             ]);
             if let (Some(fb), Some(rb)) = (fill_b, rim_b) {
@@ -1741,8 +1696,8 @@ impl NativeRenderer {
             };
             let rim_ell = D2D1_ELLIPSE {
                 point: D2D_POINT_2F { x: cx, y: cy },
-                radiusX: (r - 0.55).max(1.0),
-                radiusY: (r - 0.55).max(1.0),
+                radiusX: (r - 0.5).max(1.0),
+                radiusY: (r - 0.5).max(1.0),
             };
             unsafe {
                 fill_b.SetStartPoint(D2D_POINT_2F { x: cx, y: cy - r });
@@ -1752,12 +1707,12 @@ impl NativeRenderer {
                 rim_b.SetStartPoint(D2D_POINT_2F { x: cx, y: cy - r });
                 rim_b.SetEndPoint(D2D_POINT_2F { x: cx, y: cy + r });
                 self.dc
-                    .DrawEllipse(&rim_ell, rim_b, if primary { 1.25 } else { 1.0 }, None);
+                    .DrawEllipse(&rim_ell, rim_b, 0.9, None);
             }
         }
     }
 
-    /// Draws an authentic Apple Liquid Glass pill/badge surface using cached GPU gradient brushes (0 COM allocs/frame!).
+    /// Draws a sleek macOS Control Center pill/module button using cached GPU gradient brushes (0 COM allocs/frame!).
     #[allow(clippy::too_many_arguments)]
     pub fn draw_glass_pill_btn(
         &mut self,
@@ -1775,29 +1730,28 @@ impl NativeRenderer {
             hovered,
             active,
             primary: false,
-            accent_rgb: 0,
+            accent_rgb: if active { accent.rgb_key() } else { 0 },
         };
 
         if !self.btn_brushes.contains_key(&key) {
             if self.btn_brushes.len() > 32 {
                 self.btn_brushes.clear();
             }
-            let _ = accent;
             let (top_col, bot_col, rim_top, rim_bot) = if active {
                 let hv = if hovered { 0.08 } else { 0.0 };
                 (
-                    Rgba::new(1.0, 1.0, 1.0, 0.28 + hv),
-                    Rgba::new(1.0, 1.0, 1.0, 0.13 + hv * 0.6),
-                    Rgba::new(1.0, 1.0, 1.0, if hovered { 0.66 } else { 0.54 }),
-                    Rgba::new(1.0, 1.0, 1.0, 0.18),
+                    accent.with_alpha(0.28 + hv),
+                    accent.with_alpha(0.18 + hv * 0.6),
+                    accent.with_alpha(if hovered { 0.68 } else { 0.52 }),
+                    accent.with_alpha(0.18),
                 )
             } else {
-                let hv = if hovered { 0.10 } else { 0.0 };
+                let hv = if hovered { 0.07 } else { 0.0 };
                 (
-                    Rgba::new(1.0, 1.0, 1.0, 0.18 + hv),
-                    Rgba::new(1.0, 1.0, 1.0, 0.07 + hv * 0.6),
-                    Rgba::new(1.0, 1.0, 1.0, if hovered { 0.44 } else { 0.28 }),
-                    Rgba::new(1.0, 1.0, 1.0, 0.10),
+                    Rgba::new(1.0, 1.0, 1.0, 0.10 + hv),
+                    Rgba::new(1.0, 1.0, 1.0, 0.06 + hv * 0.6),
+                    Rgba::new(1.0, 1.0, 1.0, if hovered { 0.28 } else { 0.14 }),
+                    Rgba::new(1.0, 1.0, 1.0, 0.05),
                 )
             };
             let fill_b = self.make_linear_brush(&[
@@ -1806,8 +1760,8 @@ impl NativeRenderer {
             ]);
             let rim_b = self.make_linear_brush(&[
                 D2D1_GRADIENT_STOP { position: 0.0, color: rim_top.to_d2d() },
-                D2D1_GRADIENT_STOP { position: 0.55, color: rim_bot.to_d2d() },
-                D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::new(1.0, 1.0, 1.0, 0.18).to_d2d() },
+                D2D1_GRADIENT_STOP { position: 0.60, color: rim_bot.to_d2d() },
+                D2D1_GRADIENT_STOP { position: 1.0, color: Rgba::new(1.0, 1.0, 1.0, 0.08).to_d2d() },
             ]);
             if let (Some(fb), Some(rb)) = (fill_b, rim_b) {
                 self.btn_brushes.insert(key, (fb, rb));
@@ -1842,14 +1796,13 @@ impl NativeRenderer {
 
                 rim_b.SetStartPoint(D2D_POINT_2F { x, y });
                 rim_b.SetEndPoint(D2D_POINT_2F { x, y: y + h });
-                self.dc.DrawRoundedRectangle(&inner_rr, rim_b, 1.0, None);
+                self.dc.DrawRoundedRectangle(&inner_rr, rim_b, 0.85, None);
             }
         }
     }
 
-    /// Renders a multi-layer Apple Liquid Glass inner panel (translucent glass body, curved top
-    /// specular sheen, bottom album-art caustic glow, inner bevel & prismatic diagonal glass rim)
-    /// with ZERO per-frame COM allocations!
+    /// Renders a macOS Control Center grouped inner surface (clean dark translucent module,
+    /// subtle top catch-light, hairline inner bevel) with ZERO per-frame COM allocations!
     #[allow(clippy::too_many_arguments)]
     pub fn draw_liquid_glass_panel(
         &mut self,
@@ -1876,83 +1829,37 @@ impl NativeRenderer {
             let body = self.make_linear_brush(&[
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: Rgba::new(
-                        0.72 + tint.r * 0.28,
-                        0.76 + tint.g * 0.24,
-                        0.82 + tint.b * 0.18,
-                        0.15 + 0.05 * spec,
-                    )
-                    .to_d2d(),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.48,
-                    color: Rgba::new(tint.r * 0.18, tint.g * 0.18, tint.b * 0.22, 0.22).to_d2d(),
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.085 + 0.02 * spec).to_d2d(),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
-                    color: Rgba::new(
-                        0.50 + tint.r * 0.50,
-                        0.55 + tint.g * 0.45,
-                        0.62 + tint.b * 0.38,
-                        0.11 + 0.04 * spec,
-                    )
-                    .to_d2d(),
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.055 + 0.015 * spec).to_d2d(),
                 },
             ]);
             let sheen = self.make_radial_brush(&[
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: Rgba::new(1.0, 1.0, 1.0, 0.22 * spec).to_d2d(),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.55,
-                    color: Rgba::new(1.0, 1.0, 1.0, 0.06 * spec).to_d2d(),
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.08 * spec).to_d2d(),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
                     color: Rgba::new(1.0, 1.0, 1.0, 0.0).to_d2d(),
                 },
             ]);
-            let caustic = self.make_radial_brush(&[
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: tint.with_alpha(0.18 * (0.4 + 0.6 * spec)).to_d2d(),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: tint.with_alpha(0.0).to_d2d(),
-                },
-            ]);
-            let bevel = self.make_linear_brush(&[
-                D2D1_GRADIENT_STOP {
-                    position: 0.0,
-                    color: Rgba::new(1.0, 1.0, 1.0, 0.22 * spec).to_d2d(),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.35,
-                    color: Rgba::new(1.0, 1.0, 1.0, 0.0).to_d2d(),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 1.0,
-                    color: Rgba::new(0.0, 0.0, 0.0, 0.12).to_d2d(),
-                },
-            ]);
+            let caustic = None;
+            let bevel = None;
             let rim = self.make_linear_brush(&[
                 D2D1_GRADIENT_STOP {
                     position: 0.0,
-                    color: Rgba::new(1.0, 1.0, 1.0, 0.16 + 0.36 * spec).to_d2d(),
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.14 + 0.12 * spec).to_d2d(),
                 },
                 D2D1_GRADIENT_STOP {
-                    position: 0.45,
-                    color: Rgba::new(1.0, 1.0, 1.0, 0.08 + 0.06 * spec).to_d2d(),
-                },
-                D2D1_GRADIENT_STOP {
-                    position: 0.80,
-                    color: tint.with_alpha(0.12 + 0.18 * spec).to_d2d(),
+                    position: 0.50,
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.07 + 0.04 * spec).to_d2d(),
                 },
                 D2D1_GRADIENT_STOP {
                     position: 1.0,
-                    color: Rgba::new(1.0, 1.0, 1.0, 0.14 + 0.22 * spec).to_d2d(),
+                    color: Rgba::new(1.0, 1.0, 1.0, 0.09 + 0.05 * spec).to_d2d(),
                 },
             ]);
             self.glass_panel_brushes = Some(GlassPanelCache {

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -5,20 +6,25 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use windows::core::{implement, IUnknown, Interface, GUID, PCWSTR, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, S_OK, WPARAM};
 use windows::Win32::Media::Audio::Endpoints::{
     IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
 };
 use windows::Win32::Media::Audio::{
-    eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IAudioCaptureClient,
-    IAudioClient, IMMDevice, IMMDeviceCollection, IMMDeviceEnumerator, IMMNotificationClient,
-    IMMNotificationClient_Impl, MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT,
-    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIO_VOLUME_NOTIFICATION_DATA,
-    DEVICE_STATE, DEVICE_STATE_ACTIVE, WAVEFORMATEX,
+    eCommunications, eConsole, eMultimedia, eRender, AudioSessionStateActive,
+    AudioSessionStateExpired, EDataFlow, ERole, IAudioCaptureClient, IAudioClient,
+    IAudioSessionControl2, IAudioSessionManager2, IMMDevice, IMMDeviceCollection,
+    IMMDeviceEnumerator, IMMNotificationClient, IMMNotificationClient_Impl, ISimpleAudioVolume,
+    MMDeviceEnumerator, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED,
+    AUDCLNT_STREAMFLAGS_LOOPBACK, AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE,
+    DEVICE_STATE_ACTIVE, WAVEFORMATEX,
 };
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
     COINIT_MULTITHREADED, STGM_READ,
+};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Shell::PropertiesSystem::PROPERTYKEY;
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
@@ -60,6 +66,18 @@ pub struct AudioDevice {
     pub is_default: bool,
     pub is_headphone: bool,
     pub is_bluetooth: bool,
+    pub volume: u32,
+    pub muted: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AppAudioSession {
+    pub key: String,
+    pub name: String,
+    pub volume: u32,
+    pub muted: bool,
+    pub is_active: bool,
+    pub is_system_sounds: bool,
 }
 
 #[repr(C)]
@@ -227,12 +245,26 @@ pub fn list_output_devices() -> Vec<AudioDevice> {
             }
             let is_default = !default_id.is_empty() && id == default_id;
             let is_headphone = is_bluetooth || looks_like_headphone(&name);
+            let (volume, muted) = dev
+                .Activate::<IAudioEndpointVolume>(CLSCTX_ALL, None)
+                .ok()
+                .map(|ep| {
+                    let lvl = ep
+                        .GetMasterVolumeLevelScalar()
+                        .map(|s| (s * 100.0).round().clamp(0.0, 100.0) as u32)
+                        .unwrap_or(50);
+                    let m = ep.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                    (lvl, m)
+                })
+                .unwrap_or((50, false));
             devices.push(AudioDevice {
                 id,
                 name,
                 is_default,
                 is_headphone,
                 is_bluetooth,
+                volume,
+                muted,
             });
         }
         // Keep active device easy to spot while preserving stable alphabetical order
@@ -272,6 +304,340 @@ pub fn set_default_output_device(device_id: &str) -> bool {
         let cm = set_fn(owned.0.cast(), wide_z.as_ptr(), eCommunications.0);
         c >= 0 || m >= 0 || cm >= 0
     }
+}
+
+fn with_device_endpoint<F, R>(device_id: &str, f: F) -> Result<R, String>
+where
+    F: FnOnce(&IAudioEndpointVolume) -> Result<R, String>,
+{
+    if device_id.is_empty() || device_id.len() >= 512 || device_id.contains('\0') {
+        return Err("Invalid audio device ID".to_string());
+    }
+    let wide_z: Vec<u16> = device_id.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _com = ComInitGuard::new();
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(|e| format!("CoCreateInstance failed: {e}"))?;
+        let device = enumerator
+            .GetDevice(PCWSTR(wide_z.as_ptr()))
+            .map_err(|e| format!("GetDevice failed: {e}"))?;
+        let endpoint: IAudioEndpointVolume = device
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|e| format!("Activate IAudioEndpointVolume failed: {e}"))?;
+        f(&endpoint)
+    }
+}
+
+/// Sets the master volume (0..=100) of a specific audio output device (speakers, headphones, etc.).
+pub fn set_device_volume(device_id: &str, level: u32) -> Result<VolumeState, String> {
+    let clamped = level.min(100);
+    with_device_endpoint(device_id, |ep| unsafe {
+        let scalar = (clamped as f32) / 100.0;
+        ep.SetMasterVolumeLevelScalar(scalar, &APP_AUDIO_CTX_GUID)
+            .map_err(|e| e.to_string())?;
+        if clamped > 0 {
+            let _ = ep.SetMute(false, &APP_AUDIO_CTX_GUID);
+        }
+        let muted = ep.GetMute().map_err(|e| e.to_string())?.as_bool();
+        Ok(VolumeState {
+            level: clamped,
+            muted,
+        })
+    })
+}
+
+/// Toggles mute state on a specific audio output device.
+pub fn toggle_device_mute(device_id: &str) -> Result<VolumeState, String> {
+    with_device_endpoint(device_id, |ep| unsafe {
+        let muted = ep.GetMute().map_err(|e| e.to_string())?.as_bool();
+        ep.SetMute(!muted, &APP_AUDIO_CTX_GUID)
+            .map_err(|e| e.to_string())?;
+        let scalar = ep
+            .GetMasterVolumeLevelScalar()
+            .map_err(|e| e.to_string())?;
+        Ok(VolumeState {
+            level: (scalar * 100.0).round().clamp(0.0, 100.0) as u32,
+            muted: !muted,
+        })
+    })
+}
+
+const SYSTEM_SOUNDS_KEY: &str = "__system_sounds__";
+
+fn process_exe_stem(pid: u32) -> Option<String> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut buf = [0u16; 520];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_WIN32,
+            PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok || len == 0 {
+            return None;
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let file = full.rsplit(['\\', '/']).next().unwrap_or(&full);
+        let stem = file
+            .strip_suffix(".exe")
+            .or_else(|| file.strip_suffix(".EXE"))
+            .unwrap_or(file)
+            .trim();
+        if stem.is_empty() {
+            None
+        } else {
+            Some(stem.to_string())
+        }
+    }
+}
+
+fn friendly_app_name(stem: &str) -> String {
+    let low = stem.to_ascii_lowercase();
+    match low.as_str() {
+        "chrome" => "Google Chrome".to_string(),
+        "msedge" => "Microsoft Edge".to_string(),
+        "firefox" => "Firefox".to_string(),
+        "brave" => "Brave".to_string(),
+        "opera" | "opera_gx" => "Opera".to_string(),
+        "browser" | "coccoc" => "Cốc Cốc".to_string(),
+        "spotify" => "Spotify".to_string(),
+        "discord" | "discordptb" | "discordcanary" => "Discord".to_string(),
+        "zalo" => "Zalo".to_string(),
+        "telegram" => "Telegram".to_string(),
+        "vlc" => "VLC".to_string(),
+        "obs64" | "obs32" => "OBS Studio".to_string(),
+        "steam" | "steamwebhelper" => "Steam".to_string(),
+        "code" => "VS Code".to_string(),
+        "teams" | "ms-teams" => "Microsoft Teams".to_string(),
+        "zoom" => "Zoom".to_string(),
+        "cs2" => "Counter-Strike 2".to_string(),
+        "valorant-win64-shipping" | "valorant" => "VALORANT".to_string(),
+        "league of legends" | "leagueclientux" => "League of Legends".to_string(),
+        "applemusic" | "itunes" => "Apple Music".to_string(),
+        "foobar2000" => "foobar2000".to_string(),
+        "potplayermini64" | "potplayermini" => "PotPlayer".to_string(),
+        "mpv" => "mpv".to_string(),
+        "wmplayer" | "microsoft.media.player" => "Media Player".to_string(),
+        _ => {
+            let mut chars = stem.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+                None => stem.to_string(),
+            }
+        }
+    }
+}
+
+fn session_identity(ctrl2: &IAudioSessionControl2) -> Option<(String, String, bool)> {
+    unsafe {
+        if ctrl2.IsSystemSoundsSession() == S_OK {
+            return Some((
+                SYSTEM_SOUNDS_KEY.to_string(),
+                "System Sounds".to_string(),
+                true,
+            ));
+        }
+        let pid = ctrl2.GetProcessId().unwrap_or(0);
+        if let Some(stem) = process_exe_stem(pid) {
+            let key = stem.to_ascii_lowercase();
+            let name = friendly_app_name(&stem);
+            return Some((key, name, false));
+        }
+        if let Ok(pw) = ctrl2.GetDisplayName() {
+            let guard = CoStrGuard(pw);
+            let disp = guard.0.to_string().unwrap_or_default();
+            let clean = disp.trim();
+            if !clean.is_empty() && !clean.starts_with('@') {
+                return Some((clean.to_ascii_lowercase(), clean.to_string(), false));
+            }
+        }
+        None
+    }
+}
+
+/// Enumerates all live per-application WASAPI audio sessions on the active output device,
+/// grouped cleanly by application (e.g. Chrome, Spotify, Discord, System Sounds).
+pub fn list_app_sessions() -> Vec<AppAudioSession> {
+    unsafe {
+        let _com = ComInitGuard::new();
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return Vec::new();
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return Vec::new();
+        };
+        let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None) else {
+            return Vec::new();
+        };
+        let Ok(session_enum) = mgr.GetSessionEnumerator() else {
+            return Vec::new();
+        };
+        let count = session_enum.GetCount().unwrap_or(0);
+        let mut grouped: BTreeMap<String, AppAudioSession> = BTreeMap::new();
+
+        for i in 0..count {
+            let Ok(ctrl) = session_enum.GetSession(i) else {
+                continue;
+            };
+            let state = ctrl.GetState().unwrap_or(AudioSessionStateExpired);
+            if state == AudioSessionStateExpired {
+                continue;
+            }
+            let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                continue;
+            };
+            let Ok(vol): Result<ISimpleAudioVolume, _> = ctrl.cast() else {
+                continue;
+            };
+            let Some((key, name, is_system_sounds)) = session_identity(&ctrl2) else {
+                continue;
+            };
+            let level = vol
+                .GetMasterVolume()
+                .map(|s| (s * 100.0).round().clamp(0.0, 100.0) as u32)
+                .unwrap_or(100);
+            let muted = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+            let is_active = state == AudioSessionStateActive;
+
+            grouped
+                .entry(key.clone())
+                .and_modify(|existing| {
+                    if is_active && !existing.is_active {
+                        existing.is_active = true;
+                        existing.volume = level;
+                        existing.muted = muted;
+                    }
+                })
+                .or_insert(AppAudioSession {
+                    key,
+                    name,
+                    volume: level,
+                    muted,
+                    is_active,
+                    is_system_sounds,
+                });
+        }
+
+        let mut list: Vec<AppAudioSession> = grouped.into_values().collect();
+        // Active audio apps first, then regular apps alphabetically, System Sounds last
+        list.sort_by(|a, b| {
+            a.is_system_sounds
+                .cmp(&b.is_system_sounds)
+                .then_with(|| b.is_active.cmp(&a.is_active))
+                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        });
+        list
+    }
+}
+
+/// Sets the volume (0..=100) for every WASAPI audio session belonging to `app_key`.
+pub fn set_app_volume(app_key: &str, level: u32) -> bool {
+    let clamped = level.min(100);
+    let scalar = (clamped as f32) / 100.0;
+    let mut updated = false;
+
+    unsafe {
+        let _com = ComInitGuard::new();
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return false;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return false;
+        };
+        let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None) else {
+            return false;
+        };
+        let Ok(session_enum) = mgr.GetSessionEnumerator() else {
+            return false;
+        };
+        let count = session_enum.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = session_enum.GetSession(i) else {
+                continue;
+            };
+            let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                continue;
+            };
+            let Some((key, _, _)) = session_identity(&ctrl2) else {
+                continue;
+            };
+            if key != app_key {
+                continue;
+            }
+            if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                if vol.SetMasterVolume(scalar, &APP_AUDIO_CTX_GUID).is_ok() {
+                    if clamped > 0 {
+                        let _ = vol.SetMute(false, &APP_AUDIO_CTX_GUID);
+                    }
+                    updated = true;
+                }
+            }
+        }
+    }
+    updated
+}
+
+/// Toggles mute for every WASAPI audio session belonging to `app_key`. Returns the new mute state.
+pub fn toggle_app_mute(app_key: &str) -> Option<bool> {
+    let mut next_muted: Option<bool> = None;
+
+    unsafe {
+        let _com = ComInitGuard::new();
+        let Ok(enumerator): Result<IMMDeviceEnumerator, _> =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+        else {
+            return None;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eMultimedia) else {
+            return None;
+        };
+        let Ok(mgr): Result<IAudioSessionManager2, _> = device.Activate(CLSCTX_ALL, None) else {
+            return None;
+        };
+        let Ok(session_enum) = mgr.GetSessionEnumerator() else {
+            return None;
+        };
+        let count = session_enum.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = session_enum.GetSession(i) else {
+                continue;
+            };
+            let Ok(ctrl2): Result<IAudioSessionControl2, _> = ctrl.cast() else {
+                continue;
+            };
+            let Some((key, _, _)) = session_identity(&ctrl2) else {
+                continue;
+            };
+            if key != app_key {
+                continue;
+            }
+            if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                let target = match next_muted {
+                    Some(v) => v,
+                    None => {
+                        let cur = vol.GetMute().map(|b| b.as_bool()).unwrap_or(false);
+                        let v = !cur;
+                        next_muted = Some(v);
+                        v
+                    }
+                };
+                let _ = vol.SetMute(target, &APP_AUDIO_CTX_GUID);
+            }
+        }
+    }
+    next_muted
 }
 
 /// 100% event-driven Core Audio callback: ZERO polling, 0.00% idle CPU, <0.1ms HUD latency!

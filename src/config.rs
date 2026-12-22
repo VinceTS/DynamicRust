@@ -29,6 +29,120 @@ fn default_scaling_str() -> String {
     "default".to_string()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum ShortcutAction {
+    OpenUrl {
+        url: String,
+    },
+    LaunchApp {
+        path: String,
+    },
+    SwitchDisplay {
+        #[serde(default)]
+        device_name: String, // empty = primary monitor
+        width: u32,          // 0 = native resolution
+        height: u32,         // 0 = native resolution
+        #[serde(default)]
+        hz: u32,             // 0 = highest available Hz
+        #[serde(default = "default_scaling_str")]
+        scaling: String,     // "default" | "stretch" | "center"
+    },
+    SwitchAudioDevice {
+        #[serde(default)]
+        device_name_hint: String, // empty = cycle to next output device
+    },
+    ToggleMute,
+    ToggleIsland,
+}
+
+impl ShortcutAction {
+    pub fn kind_code(&self) -> &'static str {
+        match self {
+            Self::OpenUrl { .. } => "url",
+            Self::LaunchApp { .. } => "app",
+            Self::SwitchDisplay { .. } => "display",
+            Self::SwitchAudioDevice { .. } => "audio",
+            Self::ToggleMute => "mute",
+            Self::ToggleIsland => "island",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomShortcut {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub hotkey: String, // e.g. "Ctrl+Alt+Y", empty = quick-click only
+    pub action: ShortcutAction,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+pub fn default_shortcuts() -> Vec<CustomShortcut> {
+    vec![
+        CustomShortcut {
+            id: "yt-web".to_string(),
+            name: "YouTube".to_string(),
+            hotkey: "Ctrl+Alt+Y".to_string(),
+            action: ShortcutAction::OpenUrl {
+                url: "https://www.youtube.com".to_string(),
+            },
+            enabled: true,
+        },
+        CustomShortcut {
+            id: "terminal-app".to_string(),
+            name: "Terminal".to_string(),
+            hotkey: "Ctrl+Alt+T".to_string(),
+            action: ShortcutAction::LaunchApp {
+                path: "wt.exe".to_string(),
+            },
+            enabled: true,
+        },
+        CustomShortcut {
+            id: "disp-4x3".to_string(),
+            name: "4:3 Stretched".to_string(),
+            hotkey: "Ctrl+Alt+4".to_string(),
+            action: ShortcutAction::SwitchDisplay {
+                device_name: String::new(),
+                width: 1440,
+                height: 1080,
+                hz: 0,
+                scaling: "stretch".to_string(),
+            },
+            enabled: true,
+        },
+        CustomShortcut {
+            id: "disp-native".to_string(),
+            name: "16:9 Native".to_string(),
+            hotkey: "Ctrl+Alt+9".to_string(),
+            action: ShortcutAction::SwitchDisplay {
+                device_name: String::new(),
+                width: 0,
+                height: 0,
+                hz: 0,
+                scaling: "default".to_string(),
+            },
+            enabled: true,
+        },
+        CustomShortcut {
+            id: "audio-cycle".to_string(),
+            name: "Switch Audio".to_string(),
+            hotkey: "Ctrl+Alt+A".to_string(),
+            action: ShortcutAction::SwitchAudioDevice {
+                device_name_hint: String::new(),
+            },
+            enabled: true,
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
@@ -94,7 +208,7 @@ pub struct AppConfig {
     pub animation_speed: f32,       // 0.3..2.0 (1.0 = normal, >1 = snappier)
     pub reduce_motion: bool,        // disable spring animations
     pub memory_mode: String,        // "ultra-low" | "balanced" | "performance"
-    pub font_family: String,        // "Segoe UI Variable Text" | "Inter" | custom
+    pub font_family: String,        // "Inter" | "Segoe UI Variable Text" | "Plus Jakarta Sans"
     pub font_scale: f32,            // 0.85..1.35
     pub font_weight: u16,           // 400..700
     pub font_sharpness: String,     // "crisp" | "smooth" | "native"
@@ -108,6 +222,8 @@ pub struct AppConfig {
     pub language: String,           // "en" | "vi" | "zh"
     pub enabled_tabs: Vec<String>,
     pub quick_apps: Vec<QuickApp>,
+    // Custom Global Shortcuts (Websites, Apps, Display Ratio, Audio Switch)
+    pub shortcuts: Vec<CustomShortcut>,
     // EVKey-style Vietnamese Input Method (IME)
     pub ime_enabled: bool,                  // master toggle for built-in Vietnamese IME hook
     pub ime_vietnamese: bool,               // active typing language: true = VI, false = EN
@@ -129,10 +245,10 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             glass_preset: "liquid".to_string(),
-            glass_opacity: 0.46,
-            specular_intensity: 0.86,
-            shadow_intensity: 0.45,
-            accent_color: "#38bdf8".to_string(),
+            glass_opacity: 0.56,
+            specular_intensity: 0.72,
+            shadow_intensity: 0.52,
+            accent_color: "#0A84FF".to_string(),
             dock_position: "top-center".to_string(),
             top_offset: 10,
             horizontal_offset: 0,
@@ -189,7 +305,7 @@ impl Default for AppConfig {
             animation_speed: 1.0,
             reduce_motion: false,
             memory_mode: "ultra-low".to_string(),
-            font_family: "Segoe UI Variable Text".to_string(),
+            font_family: "Inter".to_string(),
             font_scale: 1.0,
             font_weight: 500,
             font_sharpness: "crisp".to_string(),
@@ -213,23 +329,24 @@ impl Default for AppConfig {
                     name: "Files".to_string(),
                     target: "explorer.exe".to_string(),
                     icon: "folder".to_string(),
-                    color: "#38bdf8".to_string(),
+                    color: "#0A84FF".to_string(),
                 },
                 QuickApp {
                     id: "terminal".to_string(),
                     name: "Terminal".to_string(),
                     target: "wt.exe".to_string(),
                     icon: "terminal".to_string(),
-                    color: "#a78bfa".to_string(),
+                    color: "#BF5AF2".to_string(),
                 },
                 QuickApp {
                     id: "taskmgr".to_string(),
                     name: "Task Mgr".to_string(),
                     target: "taskmgr.exe".to_string(),
                     icon: "activity".to_string(),
-                    color: "#34d399".to_string(),
+                    color: "#30D158".to_string(),
                 },
             ],
+            shortcuts: default_shortcuts(),
             ime_enabled: false,
             ime_vietnamese: true,
             ime_method: "telex".to_string(),
@@ -253,38 +370,10 @@ fn config_file_path() -> &'static Path {
 }
 
 fn build_config_file_path() -> PathBuf {
-    #[cfg(target_os = "windows")]
-    {
-        let base = std::env::var("APPDATA")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("."));
-        base.join("DynamicRust").join("config.json")
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let base = std::env::var("HOME")
-            .map(|h| {
-                PathBuf::from(h)
-                    .join("Library")
-                    .join("Application Support")
-            })
-            .unwrap_or_else(|_| PathBuf::from("."));
-        base.join("Rustamic").join("config.json")
-    }
-    #[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
-    {
-        let base = std::env::var("XDG_CONFIG_HOME")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var("HOME")
-                    .ok()
-                    .map(|h| PathBuf::from(h).join(".config"))
-            })
-            .unwrap_or_else(|| PathBuf::from("."));
-        base.join("rustamic").join("config.json")
-    }
+    let base = std::env::var("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from("."));
+    base.join("DynamicRust").join("config.json")
 }
 
 pub fn load_config() -> AppConfig {

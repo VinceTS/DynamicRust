@@ -282,11 +282,11 @@ impl CompositionBackdrop {
             .map_err(|e| e.to_string())?;
             target.SetRoot(&root).map_err(|e| e.to_string())?;
 
-            // Layer 0 (Bottom): Real-time HostBackdrop with lazy frosted brush (saves a DWM GPU effect graph!)
+            // Layer 0 (Bottom): Real-time HostBackdrop tuned to macOS Sequoia/Tahoe Vibrancy blur
             let host_backdrop = compositor
                 .CreateHostBackdropBrush()
                 .map_err(|e| format!("CreateHostBackdropBrush failed: {e}"))?;
-            let clear_brush = build_blur_brush(&compositor, &host_backdrop, 5.5, 1.55)?;
+            let clear_brush = build_blur_brush(&compositor, &host_backdrop, 12.5, 1.38)?;
 
             let backdrop_visual = compositor
                 .CreateSpriteVisual()

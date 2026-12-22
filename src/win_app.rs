@@ -1,12 +1,15 @@
-use crate::{audio, config, display, i18n, ime, lyrics, media, notifications, perf, system, tray};
-use crate::audio::{AudioDevice, AudioSpectrum, VolumeState};
-use crate::config::AppConfig;
+use crate::{
+    audio, config, display, i18n, ime, lyrics, media, notifications, perf, shortcuts, system, tray,
+};
+use crate::audio::{AppAudioSession, AudioDevice, AudioSpectrum, VolumeState};
+use crate::config::{AppConfig, CustomShortcut, ShortcutAction};
 use crate::ime::ImeController;
 use crate::lyrics::LyricsController;
 use crate::media::{MediaCommand, MediaController};
 use crate::notifications::{NotifWake, NotificationController};
 use crate::perf::{HighResTimer, PerfState};
 use crate::renderer::NativeRenderer;
+use crate::shortcuts::HotkeyRegistry;
 use std::cell::RefCell;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -40,8 +43,8 @@ use windows::Win32::UI::Input::{
     RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CAPITAL, VK_CONTROL, VK_NUMLOCK,
-    VK_SHIFT,
+    GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CAPITAL, VK_CONTROL, VK_ESCAPE,
+    VK_LWIN, VK_MENU, VK_NUMLOCK, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -56,11 +59,11 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
     SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
-    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_INPUT,
-    WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_TIMER,
-    WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY,
+    WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_POWERBROADCAST, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_TIMER, WM_WINDOWPOSCHANGED,
+    WNDCLASSEXW, WS_EX_APPWINDOW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 #[cfg(target_pointer_width = "64")]
 use windows::Win32::UI::WindowsAndMessaging::SetWindowLongPtrW;
@@ -76,6 +79,7 @@ const WM_APP_REVEAL: u32 = WM_APP + 9;
 const WM_APP_TRAY_MENU: u32 = WM_APP + 10;
 const WM_APP_FOREGROUND_CHECK: u32 = WM_APP + 11;
 const WM_APP_IME_TOGGLED: u32 = WM_APP + 12;
+const WM_APP_AUDIO_SESSIONS: u32 = WM_APP + 13;
 const WM_CONTEXTMENU: u32 = 0x007B;
 
 const SINGLE_INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\Rustamic_DynamicRust_SingleInstance_v1");
@@ -374,6 +378,8 @@ struct AppContext {
     ime_ctrl: ImeController,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
+    app_sessions_latest: Arc<Mutex<Vec<AppAudioSession>>>,
+    hotkey_registry: HotkeyRegistry,
     spectrum: AudioSpectrum,
     caps_lock_on: bool,
     num_lock_on: bool,
@@ -384,6 +390,7 @@ struct AppContext {
     last_device_hud_at: Instant,
     prev_bt_names: Vec<String>,
     pending_drag_out_path: Option<String>,
+    pending_browse_app: bool,
     drag: DragState,
     last_capsule_click: Option<(Instant, POINT, bool)>,
     click_through: bool,
@@ -1076,6 +1083,152 @@ fn sync_lyrics_request(ctx: &mut AppContext) {
     }
 }
 
+fn spawn_refresh_audio_all(ctx: &AppContext) {
+    let hwnd_raw = ctx.hwnd.0 as isize;
+    let devs_ref = ctx.audio_devices_latest.clone();
+    let sess_ref = ctx.app_sessions_latest.clone();
+    let _ = std::thread::Builder::new()
+        .name("audio-mixer-refresh".to_string())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let devs = audio::list_output_devices();
+            if let Ok(mut g) = devs_ref.lock() {
+                *g = devs;
+            }
+            let sessions = audio::list_app_sessions();
+            if let Ok(mut g) = sess_ref.lock() {
+                *g = sessions;
+            }
+            unsafe {
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_AUDIO_DEVICES,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+                let _ = PostMessageW(
+                    HWND(hwnd_raw as *mut _),
+                    WM_APP_AUDIO_SESSIONS,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        });
+}
+
+fn execute_shortcut_in_ctx(ctx: &mut AppContext, sc: &CustomShortcut) {
+    match &sc.action {
+        ShortcutAction::OpenUrl { url } => {
+            if let Some(norm) = shortcuts::normalize_url(url) {
+                let _ = shortcuts::launch_target(&norm);
+                ctx.ui
+                    .on_system_hud(SystemHudKind::ShortcutTriggered(sc.name.clone()));
+            }
+        }
+        ShortcutAction::LaunchApp { path } => {
+            if !path.trim().is_empty() {
+                let _ = shortcuts::launch_target(path);
+                ctx.ui
+                    .on_system_hud(SystemHudKind::ShortcutTriggered(sc.name.clone()));
+            }
+        }
+        ShortcutAction::SwitchDisplay {
+            device_name,
+            width,
+            height,
+            hz,
+            scaling,
+        } => {
+            if ctx.ui.monitors.is_empty() {
+                ctx.ui
+                    .set_monitors(display::enumerate_monitors(&ctx.ui.config.display_presets));
+            }
+            if let Some((dev_name, mode)) = shortcuts::resolve_display_mode_for_shortcut(
+                &ctx.ui.monitors,
+                device_name,
+                *width,
+                *height,
+                *hz,
+                scaling,
+            ) {
+                let prev = ctx
+                    .ui
+                    .monitors
+                    .iter()
+                    .find(|m| m.device_name == dev_name)
+                    .map(|m| m.current)
+                    .unwrap_or(mode);
+                match display::apply_mode(&dev_name, mode) {
+                    Ok(()) => {
+                        ctx.ui.set_monitors(display::enumerate_monitors(
+                            &ctx.ui.config.display_presets,
+                        ));
+                        ctx.ui
+                            .on_display_mode_applied(&dev_name, prev, mode, false);
+                        refresh_monitor_hz(ctx);
+                        let (_, _, expand_up, align, rect, actual_dpi) =
+                            position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                        ctx.dpi = actual_dpi;
+                        ctx.win_rect = rect;
+                        ctx.ui.set_anchor(expand_up, align);
+                        sync_timers(ctx);
+                    }
+                    Err(e) => {
+                        ctx.ui.on_display_mode_failed(e);
+                    }
+                }
+            }
+        }
+        ShortcutAction::SwitchAudioDevice { device_name_hint } => {
+            let devs = audio::list_output_devices();
+            if !devs.is_empty() {
+                let target = if !device_name_hint.trim().is_empty() {
+                    let needle = device_name_hint.to_ascii_lowercase();
+                    devs.iter()
+                        .find(|d| d.name.to_ascii_lowercase().contains(&needle))
+                        .cloned()
+                } else {
+                    let cur_idx = devs.iter().position(|d| d.is_default).unwrap_or(0);
+                    devs.get((cur_idx + 1) % devs.len()).cloned()
+                };
+                if let Some(dev) = target {
+                    let _ = audio::set_default_output_device(&dev.id);
+                    ctx.ui
+                        .on_system_hud(SystemHudKind::ShortcutTriggered(dev.name.clone()));
+                    if let Ok(v) = audio::get_volume() {
+                        ctx.ui.volume = v;
+                    }
+                    spawn_refresh_audio_all(ctx);
+                }
+            }
+        }
+        ShortcutAction::ToggleMute => {
+            if let Ok(next) = audio::toggle_mute() {
+                ctx.ui.on_volume_external(next);
+            }
+        }
+        ShortcutAction::ToggleIsland => {
+            if !ctx.visible || ctx.hidden_by_fullscreen {
+                unsafe {
+                    let _ = ShowWindow(ctx.hwnd, SW_SHOWNOACTIVATE);
+                }
+                ctx.visible = true;
+                ctx.hidden_by_fullscreen = false;
+            }
+            ctx.ui.expanded = !ctx.ui.expanded;
+            if !ctx.ui.expanded {
+                ctx.ui.settings_open = false;
+                ctx.ui.audio_picker_open = false;
+            } else {
+                ensure_above_taskbar(ctx.hwnd, true);
+                arm_topmost_burst(ctx);
+            }
+            ctx.ui.dirty = true;
+            sync_timers(ctx);
+        }
+    }
+}
+
 fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
     for eff in effects {
         match eff {
@@ -1157,16 +1310,37 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                     ctx.ui.volume = next;
                 }
             }
-            UiEffect::RefreshAudioDevices => {
-                let devs = audio::list_output_devices();
-                if let Ok(mut g) = ctx.audio_devices_latest.lock() {
-                    *g = devs.clone();
+            UiEffect::RefreshAudioAll => {
+                spawn_refresh_audio_all(ctx);
+            }
+            UiEffect::SetDeviceVolume { device_id, level } => {
+                let _ = audio::set_device_volume(&device_id, level);
+            }
+            UiEffect::ToggleDeviceMute(device_id) => {
+                if let Ok(state) = audio::toggle_device_mute(&device_id) {
+                    if let Some(dev) = ctx.ui.audio_devices.iter_mut().find(|d| d.id == device_id) {
+                        dev.muted = state.muted;
+                        dev.volume = state.level;
+                        if dev.is_default {
+                            ctx.ui.volume = state;
+                        }
+                    }
                 }
-                ctx.ui.audio_devices = devs;
+            }
+            UiEffect::SetAppVolume { app_key, level } => {
+                let _ = audio::set_app_volume(&app_key, level);
+            }
+            UiEffect::ToggleAppMute(app_key) => {
+                if let Some(muted) = audio::toggle_app_mute(&app_key) {
+                    if let Some(app) = ctx.ui.app_sessions.iter_mut().find(|s| s.key == app_key) {
+                        app.muted = muted;
+                    }
+                }
             }
             UiEffect::SetAudioOutputDevice(id) => {
                 let hwnd_raw = ctx.hwnd.0 as isize;
                 let devs_ref = ctx.audio_devices_latest.clone();
+                let sess_ref = ctx.app_sessions_latest.clone();
                 let vol_ref = ctx.volume_latest.clone();
                 let _ = std::thread::Builder::new()
                     .name("audio-switch".to_string())
@@ -1176,6 +1350,10 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                         let devs = audio::list_output_devices();
                         if let Ok(mut g) = devs_ref.lock() {
                             *g = devs;
+                        }
+                        let sessions = audio::list_app_sessions();
+                        if let Ok(mut g) = sess_ref.lock() {
+                            *g = sessions;
                         }
                         if let Ok(v) = audio::get_volume() {
                             if let Ok(mut g) = vol_ref.lock() {
@@ -1191,12 +1369,30 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                             );
                             let _ = PostMessageW(
                                 HWND(hwnd_raw as *mut _),
+                                WM_APP_AUDIO_SESSIONS,
+                                WPARAM(0),
+                                LPARAM(0),
+                            );
+                            let _ = PostMessageW(
+                                HWND(hwnd_raw as *mut _),
                                 WM_APP_VOLUME,
                                 WPARAM(0),
                                 LPARAM(0),
                             );
                         }
                     });
+            }
+            UiEffect::SyncHotkeys => {
+                ctx.hotkey_registry
+                    .sync(ctx.hwnd, &ctx.ui.config.shortcuts);
+                ctx.ui
+                    .set_hotkey_conflicts(ctx.hotkey_registry.failed_ids.clone());
+            }
+            UiEffect::ExecuteShortcut(sc) => {
+                execute_shortcut_in_ctx(ctx, &sc);
+            }
+            UiEffect::BrowseShortcutApp => {
+                ctx.pending_browse_app = true;
             }
             UiEffect::ApplyGhostMode(on) => {
                 apply_ghost_mode(ctx.hwnd, on);
@@ -1263,6 +1459,10 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.win_rect = rect;
                 ctx.ui.set_anchor(expand_up, align);
                 ctx.ime_ctrl.sync_config(&ctx.ui.config);
+                ctx.hotkey_registry
+                    .sync(ctx.hwnd, &ctx.ui.config.shortcuts);
+                ctx.ui
+                    .set_hotkey_conflicts(ctx.hotkey_registry.failed_ids.clone());
                 ctx.ui
                     .set_monitors(display::enumerate_monitors(&ctx.ui.config.display_presets));
                 refresh_monitor_hz(ctx);
@@ -1378,10 +1578,11 @@ unsafe extern "system" fn wnd_proc(
                         && ctx.last_device_hud_at.elapsed().as_millis() >= 1_500
                     {
                         ctx.last_device_hud_at = Instant::now();
+                        let tr = i18n::tr(i18n::Lang::from_code(&ctx.ui.config.language));
                         let kind = if wparam.0 == DBT_DEVICEARRIVAL {
-                            SystemHudKind::DeviceConnected("Device Connected".to_string())
+                            SystemHudKind::DeviceConnected(tr.device_connected.to_string())
                         } else {
-                            SystemHudKind::DeviceDisconnected("Device Disconnected".to_string())
+                            SystemHudKind::DeviceDisconnected(tr.device_disconnected.to_string())
                         };
                         ctx.ui.on_system_hud(kind);
                     }
@@ -1569,6 +1770,63 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_HOTKEY => {
+            let hk_id = wparam.0 as i32;
+            with_ctx(|ctx| {
+                if let Some(sc_id) = ctx.hotkey_registry.shortcut_id_for(hk_id).map(|s| s.to_string())
+                {
+                    if let Some(sc) = ctx
+                        .ui
+                        .config
+                        .shortcuts
+                        .iter()
+                        .find(|s| s.id == sc_id && s.enabled)
+                        .cloned()
+                    {
+                        execute_shortcut_in_ctx(ctx, &sc);
+                    }
+                }
+            });
+            LRESULT(0)
+        }
+        WM_KEYDOWN | WM_SYSKEYDOWN => {
+            let vk = wparam.0 as u32;
+            let handled = with_ctx(|ctx| {
+                if ctx.ui.recording_hotkey {
+                    if vk == VK_ESCAPE.0 as u32 {
+                        let eff = ctx.ui.on_hotkey_recorded(None);
+                        apply_effects(ctx, eff);
+                        return true;
+                    }
+                    let ctrl = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
+                    let alt = GetAsyncKeyState(VK_MENU.0 as i32) < 0;
+                    let shift = GetAsyncKeyState(VK_SHIFT.0 as i32) < 0;
+                    let win = GetAsyncKeyState(VK_LWIN.0 as i32) < 0
+                        || GetAsyncKeyState(VK_RWIN.0 as i32) < 0;
+                    if let Some(hk) = shortcuts::format_hotkey_from_vk(ctrl, alt, shift, win, vk) {
+                        let eff = ctx.ui.on_hotkey_recorded(Some(hk));
+                        apply_effects(ctx, eff);
+                    }
+                    return true;
+                }
+                if ctx.ui.focused_field.is_some()
+                    && vk == b'V' as u32
+                    && GetAsyncKeyState(VK_CONTROL.0 as i32) < 0
+                {
+                    if let Some(txt) = shortcuts::read_clipboard_text() {
+                        ctx.ui.on_clipboard_paste(&txt);
+                    }
+                    return true;
+                }
+                false
+            })
+            .unwrap_or(false);
+            if handled {
+                LRESULT(0)
+            } else {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            }
+        }
         WM_CHAR => {
             if let Some(ch) = char::from_u32(wparam.0 as u32) {
                 with_ctx(|ctx| {
@@ -1650,6 +1908,16 @@ unsafe extern "system" fn wnd_proc(
                     ctx.prev_bt_names = next_bt;
                     ctx.ui.audio_devices = new_devs;
                     ctx.ui.dirty = true;
+                }
+            });
+            LRESULT(0)
+        }
+        WM_APP_AUDIO_SESSIONS => {
+            with_ctx(|ctx| {
+                if let Ok(sessions) = ctx.app_sessions_latest.lock() {
+                    let list = sessions.clone();
+                    drop(sessions);
+                    ctx.ui.set_app_sessions(list);
                 }
             });
             LRESULT(0)
@@ -1997,6 +2265,9 @@ unsafe extern "system" fn wnd_proc(
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_DESTROY => {
+            with_ctx(|ctx| {
+                ctx.hotkey_registry.unregister_all(hwnd);
+            });
             set_window_owner(hwnd, HWND::default());
             PostQuitMessage(0);
             LRESULT(0)
@@ -2173,6 +2444,7 @@ pub fn run() {
     );
     let volume_latest = Arc::new(Mutex::new(VolumeState::default()));
     let audio_devices_latest = Arc::new(Mutex::new(Vec::<AudioDevice>::new()));
+    let app_sessions_latest = Arc::new(Mutex::new(Vec::<AppAudioSession>::new()));
     audio::start_volume_monitor(
         hwnd_raw,
         WM_APP_VOLUME,
@@ -2184,6 +2456,9 @@ pub fn run() {
     let mut ui_state = UiState::new(initial_cfg.clone(), hw_profile);
     ui_state.set_anchor(init_expand_up, init_align);
     ui_state.set_monitors(display::enumerate_monitors(&initial_cfg.display_presets));
+    let mut hotkey_registry = HotkeyRegistry::default();
+    hotkey_registry.sync(hwnd, &ui_state.config.shortcuts);
+    ui_state.set_hotkey_conflicts(hotkey_registry.failed_ids.clone());
     let ime_ctrl = ime::ImeController::start(&initial_cfg, hwnd, WM_APP_IME_TOGGLED);
     let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let tray_icon = TrayIcon::new(hwnd, WM_APP_TRAY);
@@ -2213,6 +2488,8 @@ pub fn run() {
             ime_ctrl,
             volume_latest,
             audio_devices_latest,
+            app_sessions_latest,
+            hotkey_registry,
             spectrum,
             caps_lock_on: init_caps,
             num_lock_on: init_num,
@@ -2223,6 +2500,7 @@ pub fn run() {
             last_device_hud_at: Instant::now() - std::time::Duration::from_secs(5),
             prev_bt_names: Vec::new(),
             pending_drag_out_path: None,
+            pending_browse_app: false,
             drag: DragState::default(),
             last_capsule_click: None,
             click_through: true,
@@ -2285,6 +2563,7 @@ pub fn run() {
 
         let mut wait_us: Option<u64> = None;
         let mut drag_out_path: Option<String> = None;
+        let mut browse_app = false;
 
         APP_CTX.with(|cell| {
             if let Some(ctx) = cell.borrow_mut().as_mut() {
@@ -2294,6 +2573,14 @@ pub fn run() {
                         ctx.taskbar_owner = HWND::default();
                     }
                     drag_out_path = Some(p);
+                }
+                if ctx.pending_browse_app {
+                    ctx.pending_browse_app = false;
+                    if !ctx.taskbar_owner.is_invalid() {
+                        set_window_owner(ctx.hwnd, HWND::default());
+                        ctx.taskbar_owner = HWND::default();
+                    }
+                    browse_app = true;
                 }
                 if ctx.pending_gpu_trim {
                     ctx.pending_gpu_trim = false;
@@ -2451,6 +2738,18 @@ pub fn run() {
                 let _ = ReleaseCapture();
             }
             let _ = system::start_file_drag_out(&path);
+            with_ctx(sync_taskbar_owner);
+        }
+
+        if browse_app {
+            unsafe {
+                let _ = ReleaseCapture();
+            }
+            if let Some(selected) = shortcuts::browse_app_file(hwnd) {
+                with_ctx(|ctx| {
+                    ctx.ui.on_browse_app_selected(selected);
+                });
+            }
             with_ctx(sync_taskbar_owner);
         }
 
