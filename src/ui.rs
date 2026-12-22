@@ -1,17 +1,62 @@
 use crate::audio::{AudioDevice, VolumeState};
-use crate::config::AppConfig;
+use crate::config::{AppConfig, DisplayPresetConfig};
+use crate::display::{AspectFilter, DisplayMode, DisplayScaling, MonitorDisplay};
 use crate::i18n::{self, Lang};
+use crate::ime::ImeMethod;
 use crate::lyrics::{LyricStatus, TrackLyrics};
 use crate::media::{MediaCommand, MediaInfo};
 use crate::notifications::NotifBanner;
 use crate::perf::HardwareProfile;
 use crate::renderer::{DecodedArt, NativeRenderer, Rgba, TextAlign};
 use crate::system::SystemStats;
+use std::collections::BTreeMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const CANVAS_W: f32 = 640.0;
 pub const CANVAS_H: f32 = 460.0;
 pub const BOTTOM_PAD: f32 = 5.0;
+
+/// True 2nd-order spring-damper for buttery, momentum-preserving Apple Dynamic Island physics.
+/// Sub-stepped 4x per frame so trajectories are unconditionally stable & identical from 60Hz to 360Hz+.
+#[derive(Clone, Copy, Debug)]
+pub struct Spring1D {
+    pub pos: f32,
+    pub vel: f32,
+}
+
+impl Spring1D {
+    pub fn new(pos: f32) -> Self {
+        Self { pos, vel: 0.0 }
+    }
+
+    pub fn snap(&mut self, target: f32) {
+        self.pos = target;
+        self.vel = 0.0;
+    }
+
+    /// Advances spring toward `target` with angular frequency `omega` (rad/s) and damping ratio `zeta`.
+    /// `zeta < 1.0` (~0.84) gives crisp organic bloom; `zeta >= 0.96` gives zero-overshoot settle.
+    pub fn step(&mut self, target: f32, dt: f32, omega: f32, zeta: f32) {
+        let clamped_dt = dt.clamp(0.0005, 0.04);
+        const SUBSTEPS: usize = 4;
+        let h = clamped_dt / SUBSTEPS as f32;
+        let k = omega * omega;
+        let c = 2.0 * zeta * omega;
+        for _ in 0..SUBSTEPS {
+            let accel = k * (target - self.pos) - c * self.vel;
+            self.vel += accel * h;
+            self.pos += self.vel * h;
+        }
+        if (self.pos - target).abs() < 0.08 && self.vel.abs() < 1.2 {
+            self.pos = target;
+            self.vel = 0.0;
+        }
+    }
+
+    pub fn is_moving(&self, target: f32) -> bool {
+        (self.pos - target).abs() > 0.08 || self.vel.abs() > 1.2
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct RectF {
@@ -32,6 +77,18 @@ pub enum StudioTab {
     Engine,
     Glass,
     Island,
+    Tools,
+}
+
+impl StudioTab {
+    fn index(self) -> usize {
+        match self {
+            Self::Engine => 0,
+            Self::Glass => 1,
+            Self::Island => 2,
+            Self::Tools => 3,
+        }
+    }
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -43,14 +100,48 @@ pub enum SystemHudKind {
     DeviceConnected(String),
     DeviceDisconnected(String),
     FocusComplete,
+    ImeMode { vietnamese: bool, method: String },
+    DisplayChanged(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum ExpandedPanel {
     Media,
+    Display,
+    Ime,
     Focus,
     Shelf,
     Perf,
+}
+
+impl ExpandedPanel {
+    pub const ALL: [ExpandedPanel; 6] = [
+        ExpandedPanel::Media,
+        ExpandedPanel::Display,
+        ExpandedPanel::Ime,
+        ExpandedPanel::Focus,
+        ExpandedPanel::Shelf,
+        ExpandedPanel::Perf,
+    ];
+
+    fn index(self) -> usize {
+        match self {
+            Self::Media => 0,
+            Self::Display => 1,
+            Self::Ime => 2,
+            Self::Focus => 3,
+            Self::Shelf => 4,
+            Self::Perf => 5,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct DisplayRevertState {
+    pub device_name: String,
+    pub previous: DisplayMode,
+    pub applied: DisplayMode,
+    pub expires_at: Instant,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -157,6 +248,37 @@ pub enum WidgetAction {
     ToggleGhostMode,
     ToggleStartWithWindows,
     SetLanguage(&'static str),
+    // EVKey-style Vietnamese IME controls
+    ToggleImeEnabled,
+    ToggleImeVietnamese,
+    SetImeVietnamese(bool),
+    SetImeMethod(&'static str),
+    SetImeHotkey(&'static str),
+    ToggleImeModernTone,
+    ToggleImeFreeTone,
+    ToggleImeAutoRestore,
+    ToggleImeFixBrowser,
+    ToggleImeAutoDisableFullscreen,
+    ToggleImeShowBadge,
+    // Per-monitor Gaming Display Switcher controls
+    SelectMonitor(usize),
+    RefreshMonitors,
+    SetDisplayAspectFilter(AspectFilter),
+    SetDisplayHzFilter(Option<u32>),
+    SetDisplayScaling(DisplayScaling),
+    ToggleDisplayAllModes,
+    ApplyDisplayMode {
+        device_name: String,
+        mode: DisplayMode,
+    },
+    TogglePinDisplayPreset {
+        device_name: String,
+        mode: DisplayMode,
+    },
+    KeepDisplayChange,
+    RevertDisplayChange,
+    ToggleDisplayConfirmRevert,
+    SetDisplayDefaultScaling(&'static str),
     FocusField(FieldId),
     DragSlider {
         id: SliderId,
@@ -192,10 +314,19 @@ pub enum UiEffect {
     StartFileDragOut(String),
     TrimRam,
     ResetConfig,
+    SyncImeConfig,
+    RefreshMonitors,
+    ApplyDisplayMode {
+        device_name: String,
+        mode: DisplayMode,
+        is_revert: bool,
+    },
 }
 
 #[derive(Default)]
 struct IdleTextMetrics {
+    ime_str: Option<&'static str>,
+    ime_w: f32,
     focus_str: Option<String>,
     focus_w: f32,
     clk_str: Option<String>,
@@ -227,6 +358,19 @@ pub struct UiState {
     pub audio_devices: Vec<AudioDevice>,
     pub stats: SystemStats,
 
+    // Per-monitor Display Switcher state
+    pub monitors: Vec<MonitorDisplay>,
+    pub selected_monitor_idx: usize,
+    pub display_aspect_filter: AspectFilter,
+    pub display_hz_filter: Option<u32>,
+    pub display_scaling: DisplayScaling,
+    pub display_show_all_modes: bool,
+    pub display_scroll_y: f32,
+    pub display_target_scroll_y: f32,
+    pub display_max_scroll: f32,
+    pub display_revert: Option<DisplayRevertState>,
+    pub display_status_error: Option<(String, Instant)>,
+
     pub expanded: bool,
     pub settings_open: bool,
     pub audio_picker_open: bool,
@@ -241,11 +385,23 @@ pub struct UiState {
     pub notif_until: Option<Instant>,
     pub idle_trim_at: Option<Instant>,
 
-    // Animated spring values (logical px)
+    // True 2nd-order physics springs + synced logical px values
+    w_spring: Spring1D,
+    h_spring: Spring1D,
+    r_spring: Spring1D,
+    x_spring: Spring1D,
     pub cur_w: f32,
     pub cur_h: f32,
     pub cur_r: f32,
     pub cur_x: f32,
+    // Smooth UI micro-animations (panel crossfade/slide, tab indicator, scroll inertia, toggles)
+    panel_anim: f32,
+    panel_dir: f32,
+    studio_tab_anim: f32,
+    mon_tab_anim: f32,
+    target_scroll_y: f32,
+    toggle_anims: BTreeMap<u32, f32>,
+
     pub expand_up: bool,
     pub anchor_align: u8, // 0 = left, 1 = center, 2 = right
     pub eq_phase: f32,
@@ -345,6 +501,8 @@ const ACCENT_PALETTE: [&str; 8] = [
 
 impl UiState {
     pub fn new(config: AppConfig, hardware: HardwareProfile) -> Self {
+        let init_scaling = DisplayScaling::from_str_code(&config.display_default_scaling);
+        let init_x = (CANVAS_W - 170.0) * 0.5;
         let mut s = Self {
             config,
             hardware,
@@ -353,6 +511,17 @@ impl UiState {
             volume: VolumeState::default(),
             audio_devices: Vec::new(),
             stats: SystemStats::default(),
+            monitors: Vec::new(),
+            selected_monitor_idx: 0,
+            display_aspect_filter: AspectFilter::All,
+            display_hz_filter: None,
+            display_scaling: init_scaling,
+            display_show_all_modes: false,
+            display_scroll_y: 0.0,
+            display_target_scroll_y: 0.0,
+            display_max_scroll: 0.0,
+            display_revert: None,
+            display_status_error: None,
             expanded: false,
             settings_open: false,
             audio_picker_open: false,
@@ -366,10 +535,20 @@ impl UiState {
             active_notif: None,
             notif_until: None,
             idle_trim_at: None,
+            w_spring: Spring1D::new(170.0),
+            h_spring: Spring1D::new(38.0),
+            r_spring: Spring1D::new(19.0),
+            x_spring: Spring1D::new(init_x),
             cur_w: 170.0,
             cur_h: 38.0,
             cur_r: 19.0,
-            cur_x: (CANVAS_W - 170.0) * 0.5,
+            cur_x: init_x,
+            panel_anim: 1.0,
+            panel_dir: 0.0,
+            studio_tab_anim: 0.0,
+            mon_tab_anim: 0.0,
+            target_scroll_y: 0.0,
+            toggle_anims: BTreeMap::new(),
             expand_up: false,
             anchor_align: 1,
             eq_phase: 0.0,
@@ -448,17 +627,83 @@ impl UiState {
             widgets: Vec::with_capacity(64),
             lyrics_stage_rect: None,
             capsule_rect: RectF {
-                x: (CANVAS_W - 170.0) * 0.5,
+                x: init_x,
                 y: 12.0,
                 w: 170.0,
                 h: 38.0,
             },
             dirty: true,
         };
-        s.cur_x = s.target_x(s.cur_w);
+        let tx = s.target_x(s.cur_w);
+        s.x_spring.snap(tx);
+        s.cur_x = tx;
         s.capsule_rect.x = s.cur_x;
         s.capsule_rect.y = s.capsule_y(s.cur_h);
         s
+    }
+
+    pub fn set_monitors(&mut self, monitors: Vec<MonitorDisplay>) {
+        self.monitors = monitors;
+        if self.selected_monitor_idx >= self.monitors.len() {
+            self.selected_monitor_idx = 0;
+        }
+        self.mon_tab_anim = self.selected_monitor_idx as f32;
+        self.dirty = true;
+    }
+
+    /// Called by platform layer when IME hotkey toggled VI/EN externally.
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub fn on_ime_toggled_external(&mut self, vietnamese: bool) {
+        self.config.ime_vietnamese = vietnamese;
+        let method = ImeMethod::from_str_code(&self.config.ime_method).label().to_string();
+        self.on_system_hud(SystemHudKind::ImeMode { vietnamese, method });
+        self.dirty = true;
+    }
+
+    /// Called by platform layer after applying a display mode (sets 12s safety revert guard if enabled).
+    pub fn on_display_mode_applied(
+        &mut self,
+        device_name: &str,
+        previous: DisplayMode,
+        applied: DisplayMode,
+        is_revert: bool,
+    ) {
+        self.display_status_error = None;
+        if !is_revert && self.config.display_confirm_revert && !previous.same_geometry_hz(&applied) {
+            self.display_revert = Some(DisplayRevertState {
+                device_name: device_name.to_string(),
+                previous,
+                applied,
+                expires_at: Instant::now() + std::time::Duration::from_secs(12),
+            });
+        } else {
+            self.display_revert = None;
+        }
+        let mon_label = self
+            .monitors
+            .iter()
+            .find(|m| m.device_name == device_name)
+            .map(|m| format!("M{} · {}", m.index, applied.format_summary()))
+            .unwrap_or_else(|| applied.format_summary());
+        self.on_system_hud(SystemHudKind::DisplayChanged(mon_label));
+        self.dirty = true;
+    }
+
+    pub fn on_display_mode_failed(&mut self, err: String) {
+        self.display_status_error = Some((err, Instant::now() + std::time::Duration::from_secs(4)));
+        self.dirty = true;
+    }
+
+    fn switch_expanded_panel(&mut self, next: ExpandedPanel) {
+        if self.expanded_panel != next {
+            let old_idx = self.expanded_panel.index() as f32;
+            let new_idx = next.index() as f32;
+            self.panel_dir = if new_idx >= old_idx { 1.0 } else { -1.0 };
+            self.panel_anim = if self.config.reduce_motion { 1.0 } else { 0.0 };
+            self.expanded_panel = next;
+            self.audio_picker_open = false;
+            self.dirty = true;
+        }
     }
 
     pub fn is_notch_mode(&self) -> bool {
@@ -633,13 +878,22 @@ impl UiState {
     }
 
     pub fn on_system_hud(&mut self, kind: SystemHudKind) {
-        if !self.config.show_system_huds && !matches!(kind, SystemHudKind::FocusComplete) {
+        if !self.config.show_system_huds
+            && !matches!(
+                kind,
+                SystemHudKind::FocusComplete
+                    | SystemHudKind::ImeMode { .. }
+                    | SystemHudKind::DisplayChanged(_)
+            )
+        {
             return;
         }
         let dur_ms = match kind {
             SystemHudKind::FocusComplete
             | SystemHudKind::DeviceConnected(_)
-            | SystemHudKind::DeviceDisconnected(_) => 2400,
+            | SystemHudKind::DeviceDisconnected(_)
+            | SystemHudKind::DisplayChanged(_) => 2400,
+            SystemHudKind::ImeMode { .. } => 1400,
             SystemHudKind::CapsLock(_)
             | SystemHudKind::NumLock(_)
             | SystemHudKind::Brightness(_) => 1500,
@@ -754,6 +1008,7 @@ impl UiState {
         self.expand_up = expand_up;
         self.anchor_align = anchor_align;
         self.cur_x = self.target_x(self.cur_w);
+        self.x_spring.snap(self.cur_x);
         self.capsule_rect = RectF {
             x: self.cur_x,
             y: self.capsule_y(self.cur_h),
@@ -949,17 +1204,27 @@ impl UiState {
         let scale = self.config.scale.clamp(0.85, 1.25);
         if self.show_studio() {
             // Keep Studio at crisp 1.0x so controls never shrink or clip
-            (536.0, 412.0, 26.0)
+            (552.0, 422.0, 26.0)
         } else if self.show_now_playing() {
-            let w = (444.0 * scale).min(CANVAS_W - 16.0);
+            let w = (468.0 * scale).min(CANVAS_W - 16.0);
             let h = match self.expanded_panel {
-                ExpandedPanel::Focus | ExpandedPanel::Perf => 186.0 * scale,
+                ExpandedPanel::Focus | ExpandedPanel::Perf => 204.0 * scale,
+                ExpandedPanel::Display => {
+                    let revert_extra = if self.display_revert.is_some() { 38.0 } else { 0.0 };
+                    let base = if self.display_show_all_modes {
+                        296.0
+                    } else {
+                        258.0
+                    };
+                    (base + revert_extra) * scale
+                }
+                ExpandedPanel::Ime => 238.0 * scale,
                 ExpandedPanel::Shelf => {
                     if self.config.pinned_files.is_empty() {
-                        164.0 * scale
+                        182.0 * scale
                     } else {
                         let rows = self.config.pinned_files.len().clamp(1, 5) as f32;
-                        (112.0 + rows * 34.0).max(156.0) * scale
+                        (128.0 + rows * 34.0).max(174.0) * scale
                     }
                 }
                 ExpandedPanel::Media => {
@@ -968,7 +1233,7 @@ impl UiState {
                     } else {
                         0.0
                     };
-                    let base_h = 164.0 * scale + lyrics_extra;
+                    let base_h = 186.0 * scale + lyrics_extra;
                     let picker_extra = if self.audio_picker_open {
                         let count = self.audio_devices.len().clamp(1, 5) as f32;
                         34.0 + count * 34.0 + 10.0
@@ -986,8 +1251,13 @@ impl UiState {
                 23.0 * scale,
             )
         } else if self.show_system_hud() {
+            let hud_w = match self.system_hud.as_ref().map(|(k, _)| k) {
+                Some(SystemHudKind::DisplayChanged(_)) => 342.0,
+                Some(SystemHudKind::ImeMode { .. }) => 264.0,
+                _ => 276.0,
+            };
             (
-                (276.0 * scale).min(CANVAS_W - 16.0),
+                (hud_w * scale).min(CANVAS_W - 16.0),
                 (44.0 * scale).min(CANVAS_H - 16.0),
                 22.0 * scale,
             )
@@ -1084,13 +1354,40 @@ impl UiState {
     pub fn is_spring_moving(&self) -> bool {
         let (tw, th, tr) = self.target_size();
         let tx = self.target_x(tw);
-        (self.cur_w - tw).abs() > 0.35
-            || (self.cur_h - th).abs() > 0.35
-            || (self.cur_r - tr).abs() > 0.25
-            || (self.cur_x - tx).abs() > 0.35
+        self.w_spring.is_moving(tw)
+            || self.h_spring.is_moving(th)
+            || self.r_spring.is_moving(tr)
+            || self.x_spring.is_moving(tx)
     }
 
-    /// Returns true ONLY when pixels actually change every frame (springs, live EQ, lyric transitions, FPS overlay, blinking caret).
+    fn has_micro_animations(&self) -> bool {
+        if self.config.reduce_motion {
+            return false;
+        }
+        let panel_moving = self.panel_anim < 0.998;
+        let studio_tab_moving =
+            self.show_studio() && (self.studio_tab_anim - self.studio_tab.index() as f32).abs() > 0.005;
+        let mon_tab_moving = self.show_now_playing()
+            && self.expanded_panel == ExpandedPanel::Display
+            && (self.mon_tab_anim - self.selected_monitor_idx as f32).abs() > 0.005;
+        let studio_scroll_moving =
+            self.show_studio() && (self.scroll_y - self.target_scroll_y).abs() > 0.25;
+        let disp_scroll_moving = self.show_now_playing()
+            && self.expanded_panel == ExpandedPanel::Display
+            && (self.display_scroll_y - self.display_target_scroll_y).abs() > 0.25;
+        let toggle_moving = self
+            .toggle_anims
+            .values()
+            .any(|&v| v > 0.005 && v < 0.995);
+        panel_moving
+            || studio_tab_moving
+            || mon_tab_moving
+            || studio_scroll_moving
+            || disp_scroll_moving
+            || toggle_moving
+    }
+
+    /// Returns true ONLY when pixels actually change every frame (springs, live EQ, lyric transitions, micro-animations, blinking caret).
     /// Static deadline timers (Volume HUD, notification banner, hover/collapse delay, steady lyric lines, idle trim) do NOT spin the GPU!
     pub fn is_animating(&self) -> bool {
         let edge_tucked = self.is_edge_tucked();
@@ -1138,6 +1435,7 @@ impl UiState {
             || (lyric_mode && !self.lyric_is_real && self.lyric_overflow_px > 0.5);
 
         self.is_spring_moving()
+            || self.has_micro_animations()
             || eq_active
             || karaoke_active
             || wavy_active
@@ -1164,6 +1462,12 @@ impl UiState {
         consider(self.edge_reveal_until);
         consider(self.volume_hud_until);
         consider(self.system_hud.as_ref().map(|(_, t)| *t));
+        if let Some(ref rev) = self.display_revert {
+            // Wake every 500ms to update countdown text, or immediately at expiry
+            let next_tick = (now + std::time::Duration::from_millis(500)).min(rev.expires_at);
+            consider(Some(next_tick));
+        }
+        consider(self.display_status_error.as_ref().map(|(_, t)| *t));
         if self.focus_running {
             consider(Some(self.focus_last_tick + std::time::Duration::from_secs(1)));
         }
@@ -1220,36 +1524,26 @@ impl UiState {
         })
     }
 
-    /// Returns desired frame interval in microseconds for continuous animations only:
-    /// - Caps collapsed lyric transitions and Auto springs to 120Hz unless the user explicitly
-    ///   selects higher `target_fps` or `uncap_fps` (never forces spin just for `show_fps_overlay`!)
-    /// - 20Hz/30Hz when ONLY tiny EQ bars are moving, 4Hz for blinking caret (near-0% GPU/CPU!)
-    pub fn desired_frame_us(&self, effective_hz: u32) -> u64 {
-        let explicit_high_hz = self.config.target_fps > 0 || self.config.uncap_fps;
-        let full_us = (1_000_000 / effective_hz.clamp(30, 500) as u64).max(1800);
-        let auto_spring_us = if explicit_high_hz {
-            full_us
-        } else {
-            full_us.max(8_333) // Cap Auto springs at 120Hz (half GPU frames on 240Hz panels!)
-        };
-        let lyric_trans_us = if explicit_high_hz {
-            full_us
-        } else {
-            full_us.max(8_333) // 120Hz exact 1/2 VSync lock on 240Hz monitors -> zero beat judder, half GPU!
-        };
+    /// True when the UI is in a high-rate interactive transition (capsule spring, panel slide,
+    /// smooth scroll, tab slide, slider drag, or lyric line transition) that should lock 1:1
+    /// to native monitor VSync (60Hz / 120Hz / 144Hz / 165Hz / 240Hz / 360Hz) with zero beat judder!
+    pub fn wants_native_vsync(&self) -> bool {
+        self.active_slider.is_some()
+            || self.is_spring_moving()
+            || self.has_micro_animations()
+            || (!self.expanded && self.is_lyric_pill_active() && self.lyric_anim < 0.999)
+            || (self.show_now_playing() && self.has_expanded_lyrics() && self.lyric_anim < 0.999)
+    }
 
-        if self.active_slider.is_some() {
+    /// Returns desired frame interval in microseconds for continuous animations only:
+    /// - Runs springs, panel transitions, smooth scrolling & lyric transitions at FULL native monitor Hz
+    ///   (144Hz / 165Hz / 240Hz / 360Hz) so there is ZERO 120Hz vs 165Hz/144Hz beat judder!
+    /// - 20Hz/30Hz/40Hz when ONLY tiny EQ bars are moving, 4Hz for blinking caret (near-0% GPU/CPU!)
+    pub fn desired_frame_us(&self, effective_hz: u32) -> u64 {
+        let full_us = (1_000_000 / effective_hz.clamp(30, 500) as u64).max(1800);
+
+        if self.wants_native_vsync() {
             full_us
-        } else if !self.expanded
-            && self.is_lyric_pill_active()
-            && (self.lyric_anim < 0.999 || self.is_spring_moving())
-        {
-            lyric_trans_us
-        } else if self.is_spring_moving() {
-            auto_spring_us
-        } else if self.show_now_playing() && self.has_expanded_lyrics() && self.lyric_anim < 0.999
-        {
-            lyric_trans_us
         } else if (!self.expanded
             && self.is_lyric_pill_active()
             && self.lyric_overflow_px > 0.5)
@@ -1258,22 +1552,22 @@ impl UiState {
                 && self.media.is_playing
                 && self.title_has_overflow)
         {
-            16_666 // 60Hz silky horizontal marquee scroll (long titles/artists or fallback title)
+            full_us.max(8_333) // Up to 120Hz silky horizontal marquee scroll
         } else if self.media.has_session && self.media.is_playing {
             if self.expanded {
                 if self.wants_live_spectrum() {
-                    25_000 // 40Hz crisp live WASAPI FFT visualizer & wavy progress
+                    20_000 // 50Hz crisp live WASAPI FFT visualizer & wavy progress
                 } else {
-                    33_333 // 30Hz smooth EQ/wavy when expanded
+                    25_000 // 40Hz smooth EQ/wavy when expanded
                 }
             } else if (self.is_lyric_pill_active()
                 && self.config.lyrics_idle_lines.clamp(1, 3) == 1
                 && self.config.lyrics_transition == "karaoke")
                 || self.wants_live_spectrum()
             {
-                33_333 // 30Hz silky low-GPU karaoke sweep or live WASAPI spectrum in collapsed pill
+                25_000 // 40Hz silky low-GPU karaoke sweep or live WASAPI spectrum in collapsed pill
             } else {
-                50_000 // 20Hz ultra-low-GPU EQ when collapsed pill
+                33_333 // 30Hz smooth low-GPU EQ when collapsed pill
             }
         } else {
             // Caret blink only
@@ -1342,6 +1636,29 @@ impl UiState {
             }
         }
 
+        // Display mode 12s safety auto-revert countdown
+        if let Some(ref rev) = self.display_revert {
+            if now >= rev.expires_at {
+                let dev = rev.device_name.clone();
+                let prev = rev.previous;
+                self.display_revert = None;
+                effects.push(UiEffect::ApplyDisplayMode {
+                    device_name: dev,
+                    mode: prev,
+                    is_revert: true,
+                });
+                self.dirty = true;
+            } else if self.show_now_playing() && self.expanded_panel == ExpandedPanel::Display {
+                self.dirty = true;
+            }
+        }
+        if let Some((_, until)) = self.display_status_error {
+            if now >= until {
+                self.display_status_error = None;
+                self.dirty = true;
+            }
+        }
+
         // Hover-to-open timer
         if let Some(open_at) = self.hover_open_at {
             if now >= open_at {
@@ -1383,7 +1700,7 @@ impl UiState {
             }
         }
 
-        // System HUD auto-dismiss (Caps/NumLock, Brightness, Bluetooth/USB, Focus complete)
+        // System HUD auto-dismiss (Caps/NumLock, Brightness, Bluetooth/USB, IME, Display, Focus)
         if let Some((_, until)) = self.system_hud {
             if now >= until {
                 self.system_hud = None;
@@ -1487,34 +1804,67 @@ impl UiState {
             self.viz_smooth[i] += (target - self.viz_smooth[i]) * alpha;
         }
 
-        // Critically-damped exponential spring interpolation (identically silky at 60Hz..360Hz!)
+        // True 2nd-order physics springs (Apple Dynamic Island feel: crisp bloom on expand, decisive settle on collapse)
         let (tw, th, tr) = self.target_size();
         let tx = self.target_x(tw);
+        let speed = self.config.animation_speed.clamp(0.3, 2.0);
         if self.config.reduce_motion {
-            self.cur_w = tw;
-            self.cur_h = th;
-            self.cur_r = tr;
-            self.cur_x = tx;
+            self.w_spring.snap(tw);
+            self.h_spring.snap(th);
+            self.r_spring.snap(tr);
+            self.x_spring.snap(tx);
+            self.panel_anim = 1.0;
+            self.studio_tab_anim = self.studio_tab.index() as f32;
+            self.mon_tab_anim = self.selected_monitor_idx as f32;
+            self.scroll_y = self.target_scroll_y;
+            self.display_scroll_y = self.display_target_scroll_y;
         } else {
-            let speed = 18.0 * self.config.animation_speed.clamp(0.3, 2.0);
-            let alpha = 1.0 - (-speed * dt.clamp(0.001, 0.05)).exp();
-            self.cur_w += (tw - self.cur_w) * alpha;
-            self.cur_h += (th - self.cur_h) * alpha;
-            self.cur_r += (tr - self.cur_r) * alpha;
-            self.cur_x += (tx - self.cur_x) * alpha;
-            if (self.cur_w - tw).abs() < 0.35 {
-                self.cur_w = tw;
+            let expanding_w = tw > self.w_spring.pos + 4.0;
+            let expanding_h = th > self.h_spring.pos + 4.0;
+            let omega_w = (if expanding_w { 22.0 } else { 25.0 }) * speed;
+            let zeta_w = if expanding_w { 0.84 } else { 0.96 };
+            let omega_h = (if expanding_h { 21.0 } else { 25.0 }) * speed;
+            let zeta_h = if expanding_h { 0.84 } else { 0.96 };
+            let omega_r = 24.0 * speed;
+            let omega_x = 24.0 * speed;
+
+            self.w_spring.step(tw, dt, omega_w, zeta_w);
+            self.h_spring.step(th, dt, omega_h, zeta_h);
+            self.r_spring.step(tr, dt, omega_r, 0.94);
+            self.x_spring.step(tx, dt, omega_x, 0.92);
+
+            // Micro-animations: panel cross-fade/slide, tab indicator glide, smooth scroll inertia
+            if self.panel_anim < 1.0 {
+                let rate = 5.4 * speed;
+                self.panel_anim = (self.panel_anim + dt.clamp(0.001, 0.04) * rate).min(1.0);
             }
-            if (self.cur_h - th).abs() < 0.35 {
-                self.cur_h = th;
+            let ui_alpha = 1.0 - (-20.0 * speed * dt.clamp(0.001, 0.04)).exp();
+            let st_target = self.studio_tab.index() as f32;
+            self.studio_tab_anim += (st_target - self.studio_tab_anim) * ui_alpha;
+            if (self.studio_tab_anim - st_target).abs() < 0.004 {
+                self.studio_tab_anim = st_target;
             }
-            if (self.cur_r - tr).abs() < 0.25 {
-                self.cur_r = tr;
+            let mt_target = self.selected_monitor_idx as f32;
+            self.mon_tab_anim += (mt_target - self.mon_tab_anim) * ui_alpha;
+            if (self.mon_tab_anim - mt_target).abs() < 0.004 {
+                self.mon_tab_anim = mt_target;
             }
-            if (self.cur_x - tx).abs() < 0.35 {
-                self.cur_x = tx;
+            let scroll_alpha = 1.0 - (-22.0 * dt.clamp(0.001, 0.04)).exp();
+            self.scroll_y += (self.target_scroll_y - self.scroll_y) * scroll_alpha;
+            if (self.scroll_y - self.target_scroll_y).abs() < 0.25 {
+                self.scroll_y = self.target_scroll_y;
+            }
+            self.display_scroll_y +=
+                (self.display_target_scroll_y - self.display_scroll_y) * scroll_alpha;
+            if (self.display_scroll_y - self.display_target_scroll_y).abs() < 0.25 {
+                self.display_scroll_y = self.display_target_scroll_y;
             }
         }
+
+        self.cur_w = self.w_spring.pos.max(20.0);
+        self.cur_h = self.h_spring.pos.max(4.0);
+        self.cur_r = self.r_spring.pos.max(2.0);
+        self.cur_x = self.x_spring.pos;
 
         self.capsule_rect = RectF {
             x: self.cur_x,
@@ -1760,6 +2110,7 @@ impl UiState {
                     self.settings_open = true;
                     self.audio_picker_open = false;
                     self.scroll_y = 0.0;
+                    self.target_scroll_y = 0.0;
                 }
                 WidgetAction::CloseStudio => {
                     self.settings_open = false;
@@ -1777,6 +2128,7 @@ impl UiState {
                 WidgetAction::SelectTab(tab) => {
                     self.studio_tab = tab;
                     self.scroll_y = 0.0;
+                    self.target_scroll_y = 0.0;
                 }
                 WidgetAction::TrimRam => effects.push(UiEffect::TrimRam),
                 WidgetAction::ResetConfig => effects.push(UiEffect::ResetConfig),
@@ -1950,8 +2302,10 @@ impl UiState {
                     effects.push(UiEffect::SaveConfig);
                 }
                 WidgetAction::SelectExpandedPanel(panel) => {
-                    self.audio_picker_open = false;
-                    self.expanded_panel = panel;
+                    self.switch_expanded_panel(panel);
+                    if panel == ExpandedPanel::Display && self.monitors.is_empty() {
+                        effects.push(UiEffect::RefreshMonitors);
+                    }
                 }
                 WidgetAction::FocusToggleRun => {
                     self.focus_running = !self.focus_running;
@@ -2046,6 +2400,158 @@ impl UiState {
                     self.config.language = code.to_string();
                     effects.push(UiEffect::SaveConfig);
                 }
+                // EVKey-style Vietnamese IME controls
+                WidgetAction::ToggleImeEnabled => {
+                    self.config.ime_enabled = !self.config.ime_enabled;
+                    effects.push(UiEffect::SyncImeConfig);
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleImeVietnamese => {
+                    if !self.config.ime_enabled {
+                        self.config.ime_enabled = true;
+                        self.config.ime_vietnamese = true;
+                    } else {
+                        self.config.ime_vietnamese = !self.config.ime_vietnamese;
+                    }
+                    let method = ImeMethod::from_str_code(&self.config.ime_method)
+                        .label()
+                        .to_string();
+                    self.on_system_hud(SystemHudKind::ImeMode {
+                        vietnamese: self.config.ime_vietnamese,
+                        method,
+                    });
+                    effects.push(UiEffect::SyncImeConfig);
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SetImeVietnamese(vi) => {
+                    if !self.config.ime_enabled {
+                        self.config.ime_enabled = true;
+                    }
+                    self.config.ime_vietnamese = vi;
+                    effects.push(UiEffect::SyncImeConfig);
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SetImeMethod(m) => {
+                    self.config.ime_method = m.to_string();
+                    effects.push(UiEffect::SyncImeConfig);
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SetImeHotkey(hk) => {
+                    self.config.ime_hotkey = hk.to_string();
+                    effects.push(UiEffect::SyncImeConfig);
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleImeModernTone => {
+                    self.config.ime_modern_tone = !self.config.ime_modern_tone;
+                    effects.push(UiEffect::SyncImeConfig);
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleImeFreeTone => {
+                    self.config.ime_free_tone = !self.config.ime_free_tone;
+                    effects.push(UiEffect::SyncImeConfig);
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleImeAutoRestore => {
+                    self.config.ime_auto_restore = !self.config.ime_auto_restore;
+                    effects.push(UiEffect::SyncImeConfig);
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleImeFixBrowser => {
+                    self.config.ime_fix_browser = !self.config.ime_fix_browser;
+                    effects.push(UiEffect::SyncImeConfig);
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleImeAutoDisableFullscreen => {
+                    self.config.ime_auto_disable_fullscreen =
+                        !self.config.ime_auto_disable_fullscreen;
+                    effects.push(UiEffect::SyncImeConfig);
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleImeShowBadge => {
+                    self.config.ime_show_badge = !self.config.ime_show_badge;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                // Per-Monitor Gaming Display Switcher controls
+                WidgetAction::SelectMonitor(idx) => {
+                    if idx < self.monitors.len() {
+                        self.selected_monitor_idx = idx;
+                        self.display_hz_filter = None;
+                        self.display_scroll_y = 0.0;
+                        self.display_target_scroll_y = 0.0;
+                    }
+                }
+                WidgetAction::RefreshMonitors => {
+                    effects.push(UiEffect::RefreshMonitors);
+                }
+                WidgetAction::SetDisplayAspectFilter(f) => {
+                    self.display_aspect_filter = f;
+                    self.display_scroll_y = 0.0;
+                    self.display_target_scroll_y = 0.0;
+                }
+                WidgetAction::SetDisplayHzFilter(hz) => {
+                    self.display_hz_filter = hz;
+                }
+                WidgetAction::SetDisplayScaling(sc) => {
+                    self.display_scaling = sc;
+                    self.config.display_default_scaling = sc.as_str_code().to_string();
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::ToggleDisplayAllModes => {
+                    self.display_show_all_modes = !self.display_show_all_modes;
+                    self.display_scroll_y = 0.0;
+                    self.display_target_scroll_y = 0.0;
+                }
+                WidgetAction::ApplyDisplayMode { device_name, mode } => {
+                    effects.push(UiEffect::ApplyDisplayMode {
+                        device_name,
+                        mode,
+                        is_revert: false,
+                    });
+                }
+                WidgetAction::TogglePinDisplayPreset { device_name, mode } => {
+                    if let Some(pos) = self.config.display_presets.iter().position(|p| {
+                        p.device_name.eq_ignore_ascii_case(&device_name)
+                            && p.width == mode.width
+                            && p.height == mode.height
+                            && p.hz == mode.hz
+                    }) {
+                        self.config.display_presets.remove(pos);
+                    } else {
+                        if self.config.display_presets.len() >= 16 {
+                            self.config.display_presets.remove(0);
+                        }
+                        self.config.display_presets.push(DisplayPresetConfig {
+                            device_name,
+                            width: mode.width,
+                            height: mode.height,
+                            hz: mode.hz,
+                            scaling: mode.scaling.as_str_code().to_string(),
+                        });
+                    }
+                    effects.push(UiEffect::SaveConfig);
+                    effects.push(UiEffect::RefreshMonitors);
+                }
+                WidgetAction::KeepDisplayChange => {
+                    self.display_revert = None;
+                }
+                WidgetAction::RevertDisplayChange => {
+                    if let Some(rev) = self.display_revert.take() {
+                        effects.push(UiEffect::ApplyDisplayMode {
+                            device_name: rev.device_name,
+                            mode: rev.previous,
+                            is_revert: true,
+                        });
+                    }
+                }
+                WidgetAction::ToggleDisplayConfirmRevert => {
+                    self.config.display_confirm_revert = !self.config.display_confirm_revert;
+                    effects.push(UiEffect::SaveConfig);
+                }
+                WidgetAction::SetDisplayDefaultScaling(code) => {
+                    self.config.display_default_scaling = code.to_string();
+                    self.display_scaling = DisplayScaling::from_str_code(code);
+                    effects.push(UiEffect::SaveConfig);
+                }
                 WidgetAction::FocusField(field) => {
                     self.focused_field = Some(field);
                     self.edit_buffer = self.read_field_text(field);
@@ -2105,12 +2611,27 @@ impl UiState {
     pub fn on_wheel(&mut self, delta: i32) -> Vec<UiEffect> {
         let mut effects = Vec::new();
         if self.show_studio() {
-            self.scroll_y = (self.scroll_y - (delta as f32) * 0.35).clamp(0.0, self.max_scroll);
+            self.target_scroll_y =
+                (self.target_scroll_y - (delta as f32) * 0.42).clamp(0.0, self.max_scroll);
+            if self.config.reduce_motion {
+                self.scroll_y = self.target_scroll_y;
+            }
             self.dirty = true;
         } else if self.show_now_playing() && self.audio_picker_open && self.picker_max_scroll > 0.0
         {
             self.picker_scroll_y =
                 (self.picker_scroll_y - (delta as f32) * 0.35).clamp(0.0, self.picker_max_scroll);
+            self.dirty = true;
+        } else if self.show_now_playing()
+            && self.expanded_panel == ExpandedPanel::Display
+            && self.display_show_all_modes
+            && self.display_max_scroll > 0.5
+        {
+            self.display_target_scroll_y = (self.display_target_scroll_y - (delta as f32) * 0.42)
+                .clamp(0.0, self.display_max_scroll);
+            if self.config.reduce_motion {
+                self.display_scroll_y = self.display_target_scroll_y;
+            }
             self.dirty = true;
         } else if self.show_now_playing() && !self.audio_picker_open {
             let over_volume = self.expanded_panel == ExpandedPanel::Media
@@ -2128,18 +2649,19 @@ impl UiState {
                 let step = if delta > 0 { 4 } else { -4 };
                 effects.push(UiEffect::AdjustVolume(step));
             } else if delta != 0 {
-                // Scroll wheel cycles expanded Island pages cleanly: Media <-> Focus <-> Shelf <-> Perf!
-                self.expanded_panel = match (self.expanded_panel, delta < 0) {
-                    (ExpandedPanel::Media, true) => ExpandedPanel::Focus,
-                    (ExpandedPanel::Focus, true) => ExpandedPanel::Shelf,
-                    (ExpandedPanel::Shelf, true) => ExpandedPanel::Perf,
-                    (ExpandedPanel::Perf, true) => ExpandedPanel::Media,
-                    (ExpandedPanel::Media, false) => ExpandedPanel::Perf,
-                    (ExpandedPanel::Perf, false) => ExpandedPanel::Shelf,
-                    (ExpandedPanel::Shelf, false) => ExpandedPanel::Focus,
-                    (ExpandedPanel::Focus, false) => ExpandedPanel::Media,
+                // Scroll wheel cycles expanded Island pages smoothly!
+                let cur = self.expanded_panel.index();
+                let len = ExpandedPanel::ALL.len();
+                let next_idx = if delta < 0 {
+                    (cur + 1) % len
+                } else {
+                    (cur + len - 1) % len
                 };
-                self.dirty = true;
+                let next = ExpandedPanel::ALL[next_idx];
+                self.switch_expanded_panel(next);
+                if next == ExpandedPanel::Display && self.monitors.is_empty() {
+                    effects.push(UiEffect::RefreshMonitors);
+                }
             }
         } else {
             let step = if delta > 0 { 4 } else { -4 };
@@ -2498,6 +3020,9 @@ impl UiState {
                 self.live_fps.hash(&mut h);
                 self.focus_running.hash(&mut h);
                 (if self.focus_running { self.focus_rem_secs } else { 0 }).hash(&mut h);
+                self.config.ime_enabled.hash(&mut h);
+                self.config.ime_vietnamese.hash(&mut h);
+                self.config.ime_show_badge.hash(&mut h);
                 (self.config.scale * 100.0).round().to_bits().hash(&mut h);
                 (self.config.font_scale * 100.0).round().to_bits().hash(&mut h);
                 self.config.font_family.hash(&mut h);
@@ -3019,7 +3544,9 @@ impl UiState {
         let has_priv =
             self.config.show_privacy_dots && (self.stats.camera_active || self.stats.mic_active);
         let has_focus = self.focus_running;
-        let has_right = has_focus
+        let has_ime = self.config.ime_enabled && self.config.ime_show_badge;
+        let has_right = has_ime
+            || has_focus
             || self.config.show_clock
             || has_bat
             || self.config.show_sys_stats
@@ -3032,6 +3559,17 @@ impl UiState {
         let media_gap = 8.0 * s;
         let left_w = if has_media {
             thumb_sz + media_gap + eq_w
+        } else {
+            0.0
+        };
+
+        let ime_str = if has_ime {
+            Some(if self.config.ime_vietnamese { "VI" } else { "EN" })
+        } else {
+            None
+        };
+        let ime_w = if has_ime {
+            (26.0 * s).ceil()
         } else {
             0.0
         };
@@ -3132,7 +3670,14 @@ impl UiState {
         let gap_md = (9.0 * s).round();
         let mut right_w = 0.0f32;
         let mut r_items = 0;
+        if ime_w > 0.0 {
+            right_w += ime_w;
+            r_items += 1;
+        }
         if focus_w > 0.0 {
+            if r_items > 0 {
+                right_w += gap_sm;
+            }
             right_w += focus_w;
             r_items += 1;
         }
@@ -3172,6 +3717,8 @@ impl UiState {
         }
 
         self.idle_metrics = IdleTextMetrics {
+            ime_str,
+            ime_w,
             focus_str,
             focus_w,
             clk_str,
@@ -3227,7 +3774,9 @@ impl UiState {
         let has_bat = self.config.show_battery && self.stats.has_battery;
         let has_priv =
             self.config.show_privacy_dots && (self.stats.camera_active || self.stats.mic_active);
-        let has_right = self.focus_running
+        let has_ime = self.config.ime_enabled && self.config.ime_show_badge;
+        let has_right = has_ime
+            || self.focus_running
             || self.config.show_clock
             || has_bat
             || self.config.show_sys_stats
@@ -3751,8 +4300,61 @@ impl UiState {
         let right_total = self.idle_metrics.right_total;
         let m = &self.idle_metrics;
 
-        let draw_right_group = |r: &mut NativeRenderer, raw_rx: f32| {
+        let ime_is_vi = self.config.ime_vietnamese;
+        let mouse_x = self.mouse_x;
+        let mouse_y = self.mouse_y;
+
+        let draw_right_group = |r: &mut NativeRenderer, raw_rx: f32| -> Option<RectF> {
             let mut rx = raw_rx.round();
+            let mut ime_hit: Option<RectF> = None;
+            if let Some(ime_txt) = m.ime_str {
+                let bh = (18.0 * s).min(pill_h - 8.0).max(14.0).round();
+                let by = (locked_mid_y - bh * 0.5).round();
+                let br = RectF {
+                    x: rx,
+                    y: by,
+                    w: m.ime_w,
+                    h: bh,
+                };
+                let hov = br.contains(mouse_x, mouse_y);
+                let col = if ime_is_vi {
+                    Rgba::u8(52, 211, 153, 1.0)
+                } else {
+                    Rgba::new(0.82, 0.86, 0.94, 0.88)
+                };
+                r.fill_rounded_rect(
+                    br.x,
+                    br.y,
+                    br.w,
+                    br.h,
+                    bh * 0.5,
+                    col.with_alpha((if ime_is_vi { 0.24 } else { 0.14 } + if hov { 0.10 } else { 0.0 }) * idle_alpha),
+                );
+                r.draw_rounded_rect(
+                    br.x,
+                    br.y,
+                    br.w,
+                    br.h,
+                    bh * 0.5,
+                    1.0,
+                    col.with_alpha((if ime_is_vi { 0.68 } else { 0.34 }) * idle_alpha),
+                );
+                r.draw_text(
+                    ime_txt,
+                    br.x,
+                    br.y,
+                    br.w,
+                    br.h,
+                    family,
+                    10.2 * eff_fscale,
+                    700,
+                    col.with_alpha(0.98 * idle_alpha),
+                    TextAlign::Center,
+                    crisp,
+                );
+                ime_hit = Some(br);
+                rx += m.ime_w + gap_sm;
+            }
             if let Some(ref f_txt) = m.focus_str {
                 let bh = (18.0 * s).min(pill_h - 8.0).max(14.0).round();
                 let by = (locked_mid_y - bh * 0.5).round();
@@ -3881,8 +4483,10 @@ impl UiState {
                     r.fill_circle(dx, locked_mid_y, 3.1 * s, Rgba::u8(251, 146, 60, idle_alpha));
                 }
             }
+            ime_hit
         };
 
+        let mut ime_hit_rect: Option<RectF> = None;
         if has_media && has_right {
             // Clean tight Dynamic Island layout: concentric album art on left, status on right, no divider!
             let content_w = left_w + group_gap + right_total;
@@ -3898,7 +4502,7 @@ impl UiState {
                 self.media.is_playing,
                 self.eq_phase,
             );
-            draw_right_group(r, start_x + left_w + group_gap);
+            ime_hit_rect = draw_right_group(r, start_x + left_w + group_gap);
         } else if has_media {
             draw_media_group(
                 r,
@@ -3908,7 +4512,7 @@ impl UiState {
                 self.eq_phase,
             );
         } else if has_right {
-            draw_right_group(r, mid_x - right_total * 0.5);
+            ime_hit_rect = draw_right_group(r, mid_x - right_total * 0.5);
         } else {
             let s_tr = i18n::tr(Lang::from_code(&self.config.language));
             r.draw_text(
@@ -3924,6 +4528,12 @@ impl UiState {
                 TextAlign::Center,
                 crisp,
             );
+        }
+        if let Some(br) = ime_hit_rect {
+            self.widgets.push(HitItem {
+                rect: br,
+                action: WidgetAction::ToggleImeVietnamese,
+            });
         }
     }
 
@@ -4173,6 +4783,125 @@ impl UiState {
                     ch,
                     family,
                     12.2 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.98),
+                    TextAlign::Left,
+                    crisp,
+                );
+            }
+            SystemHudKind::ImeMode { vietnamese, method } => {
+                let col = if *vietnamese {
+                    Rgba::u8(52, 211, 153, 0.98)
+                } else {
+                    Rgba::new(0.80, 0.85, 0.94, 0.88)
+                };
+                r.fill_rounded_rect(
+                    icon_x - 12.0,
+                    mid_y - 10.0,
+                    24.0,
+                    20.0,
+                    7.0,
+                    col.with_alpha(if *vietnamese { 0.28 } else { 0.14 }),
+                );
+                r.draw_rounded_rect(
+                    icon_x - 12.0,
+                    mid_y - 10.0,
+                    24.0,
+                    20.0,
+                    7.0,
+                    1.2,
+                    col.with_alpha(0.85),
+                );
+                r.draw_text(
+                    if *vietnamese { "VI" } else { "EN" },
+                    icon_x - 12.0,
+                    mid_y - 10.0,
+                    24.0,
+                    20.0,
+                    family,
+                    10.5 * fscale,
+                    700,
+                    col,
+                    TextAlign::Center,
+                    crisp,
+                );
+                let title = if *vietnamese {
+                    tr.ime_mode_vi
+                } else {
+                    tr.ime_mode_en
+                };
+                r.draw_text(
+                    title,
+                    cx + 44.0,
+                    cy,
+                    (cw - 118.0).max(60.0),
+                    ch,
+                    family,
+                    12.2 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.96),
+                    TextAlign::Left,
+                    crisp,
+                );
+                let pill_w = 56.0;
+                let pill_x = cx + cw - pill_w - 14.0;
+                r.fill_rounded_rect(
+                    pill_x,
+                    mid_y - 10.0,
+                    pill_w,
+                    20.0,
+                    10.0,
+                    col.with_alpha(if *vietnamese { 0.24 } else { 0.12 }),
+                );
+                r.draw_text(
+                    if *vietnamese { method.as_str() } else { "RAW" },
+                    pill_x,
+                    mid_y - 10.0,
+                    pill_w,
+                    20.0,
+                    family,
+                    10.2 * fscale,
+                    700,
+                    col,
+                    TextAlign::Center,
+                    crisp,
+                );
+            }
+            SystemHudKind::DisplayChanged(summary) => {
+                // Crisp monitor icon + glowing resolution/aspect/Hz summary
+                r.fill_rounded_rect(
+                    icon_x - 10.0,
+                    mid_y - 8.0,
+                    20.0,
+                    13.0,
+                    3.0,
+                    accent.with_alpha(0.22),
+                );
+                r.draw_rounded_rect(
+                    icon_x - 10.0,
+                    mid_y - 8.0,
+                    20.0,
+                    13.0,
+                    3.0,
+                    1.3,
+                    accent.with_alpha(0.92),
+                );
+                r.draw_line(
+                    icon_x - 4.0,
+                    mid_y + 7.5,
+                    icon_x + 4.0,
+                    mid_y + 7.5,
+                    1.5,
+                    accent.with_alpha(0.85),
+                );
+                r.draw_text(
+                    summary,
+                    cx + 42.0,
+                    cy,
+                    (cw - 56.0).max(80.0),
+                    ch,
+                    family,
+                    12.0 * fscale,
                     700,
                     Rgba::new(1.0, 1.0, 1.0, 0.98),
                     TextAlign::Left,
@@ -4472,41 +5201,1265 @@ impl UiState {
             action: WidgetAction::OpenStudio,
         });
 
-        // Vertical 4-dot page rail on the right edge (matches vertical scroll wheel direction!)
+        // Smooth cubic ease-out slide/reveal on panel switches (zero jarring hard jumps!)
+        let panel_ease = 1.0 - (1.0 - self.panel_anim.clamp(0.0, 1.0)).powi(3);
+        let slide_dy = if self.config.reduce_motion {
+            0.0
+        } else {
+            (1.0 - panel_ease) * 8.0 * self.panel_dir
+        };
+        let nav_strip_h = 26.0 * s;
+
+        // Vertical 6-dot page rail + bottom Liquid Glass Quick-Nav Pill Strip (1-click access to all panels!)
+        let ime_on = self.config.ime_enabled && self.config.ime_vietnamese;
+        let mouse_x = self.mouse_x;
+        let mouse_y = self.mouse_y;
         let draw_page_dots = |r: &mut NativeRenderer,
                               widgets: &mut Vec<HitItem>,
                               active_panel: ExpandedPanel| {
+            // 1. Right-edge vertical dot rail
             let dot_x = cx + cw - 9.5 * s;
-            let panels = [
-                ExpandedPanel::Media,
-                ExpandedPanel::Focus,
-                ExpandedPanel::Shelf,
-                ExpandedPanel::Perf,
-            ];
-            let spacing = 12.5;
+            let panels = ExpandedPanel::ALL;
+            let spacing = 11.0;
             let total_h = (panels.len() as f32 - 1.0) * spacing;
-            let start_y = cy + (ch - total_h) * 0.5;
+            let start_y = cy + (ch - nav_strip_h - total_h) * 0.5;
             for (i, panel) in panels.iter().enumerate() {
                 let dy = start_y + i as f32 * spacing;
                 let is_cur = *panel == active_panel;
                 if is_cur {
-                    r.fill_rounded_rect(dot_x - 1.9, dy - 5.5, 3.8, 11.0, 1.9, accent);
+                    r.fill_rounded_rect(dot_x - 1.9, dy - 5.0, 3.8, 10.0, 1.9, accent);
                 } else {
-                    r.fill_circle(dot_x, dy, 2.2, Rgba::new(1.0, 1.0, 1.0, 0.34));
+                    r.fill_circle(dot_x, dy, 2.0, Rgba::new(1.0, 1.0, 1.0, 0.32));
                 }
                 widgets.push(HitItem {
                     rect: RectF {
                         x: dot_x - 6.5,
-                        y: dy - 6.0,
+                        y: dy - 5.5,
                         w: 13.0,
-                        h: 12.0,
+                        h: 11.0,
                     },
+                    action: WidgetAction::SelectExpandedPanel(*panel),
+                });
+            }
+
+            // 2. Bottom Quick-Nav Liquid Glass Dock Strip
+            let bar_x = cx + pad_x;
+            let bar_w = (cw - pad_x - pad_r).max(180.0);
+            let bar_h = 21.0 * s;
+            let bar_y = cy + ch - bar_h - 6.0 * s;
+            r.fill_rounded_rect(
+                bar_x,
+                bar_y,
+                bar_w,
+                bar_h,
+                bar_h * 0.5,
+                Rgba::new(1.0, 1.0, 1.0, 0.07),
+            );
+            r.draw_rounded_rect(
+                bar_x,
+                bar_y,
+                bar_w,
+                bar_h,
+                bar_h * 0.5,
+                0.75,
+                Rgba::new(1.0, 1.0, 1.0, 0.14),
+            );
+            let nav_items: [(ExpandedPanel, &str); 6] = [
+                (ExpandedPanel::Media, tr.nav_media),
+                (ExpandedPanel::Display, tr.nav_display),
+                (ExpandedPanel::Ime, tr.nav_ime),
+                (ExpandedPanel::Focus, tr.nav_focus),
+                (ExpandedPanel::Shelf, tr.nav_shelf),
+                (ExpandedPanel::Perf, tr.nav_perf),
+            ];
+            let seg_w = (bar_w - 4.0) / nav_items.len() as f32;
+            for (i, (panel, lbl)) in nav_items.iter().enumerate() {
+                let nr = RectF {
+                    x: bar_x + 2.0 + i as f32 * seg_w,
+                    y: bar_y + 2.0,
+                    w: seg_w - 1.0,
+                    h: bar_h - 4.0,
+                };
+                let is_cur = *panel == active_panel;
+                let hov = nr.contains(mouse_x, mouse_y);
+                if is_cur || hov {
+                    r.fill_rounded_rect(
+                        nr.x,
+                        nr.y,
+                        nr.w,
+                        nr.h,
+                        nr.h * 0.5,
+                        if is_cur {
+                            accent.with_alpha(0.24)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.11)
+                        },
+                    );
+                    if is_cur {
+                        r.draw_rounded_rect(
+                            nr.x,
+                            nr.y,
+                            nr.w,
+                            nr.h,
+                            nr.h * 0.5,
+                            0.85,
+                            accent.with_alpha(0.55),
+                        );
+                    }
+                }
+                // Live emerald dot on VI/EN tab when Vietnamese IME is actively engaged
+                if *panel == ExpandedPanel::Ime && ime_on {
+                    r.fill_circle(
+                        nr.x + 7.5 * s,
+                        nr.y + nr.h * 0.5,
+                        2.5 * s,
+                        Rgba::u8(52, 211, 153, 0.96),
+                    );
+                }
+                r.draw_text(
+                    lbl,
+                    nr.x + if *panel == ExpandedPanel::Ime && ime_on { 5.0 * s } else { 0.0 },
+                    nr.y,
+                    nr.w - if *panel == ExpandedPanel::Ime && ime_on { 5.0 * s } else { 0.0 },
+                    nr.h,
+                    family,
+                    9.8 * fscale * s,
+                    if is_cur { 700 } else { 600 },
+                    if is_cur {
+                        Rgba::new(1.0, 1.0, 1.0, 0.98)
+                    } else if hov {
+                        Rgba::new(1.0, 1.0, 1.0, 0.90)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.64)
+                    },
+                    TextAlign::Center,
+                    crisp,
+                );
+                widgets.push(HitItem {
+                    rect: nr,
                     action: WidgetAction::SelectExpandedPanel(*panel),
                 });
             }
         };
 
-        // Alternate expanded pages (scrolled vertically via mouse wheel): Focus, Shelf, System Monitor!
+        // -------------------------------------------------------------------
+        // PANEL: PER-MONITOR GAMING DISPLAY SWITCHER (Resolution / Aspect / Hz)
+        // -------------------------------------------------------------------
+        if self.expanded_panel == ExpandedPanel::Display {
+            let hdr_txt = tr.display_title.to_uppercase();
+            let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
+                .clamp(84.0, 190.0);
+            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, false, accent);
+            r.draw_text(
+                &hdr_txt,
+                art_x,
+                art_y + 2.0,
+                hdr_w,
+                20.0,
+                family,
+                10.0 * fscale,
+                700,
+                accent,
+                TextAlign::Center,
+                crisp,
+            );
+
+            // Compact Rescan button beside header
+            let rescan_w = 54.0 * s;
+            let rescan_r = RectF {
+                x: art_x + hdr_w + 6.0,
+                y: art_y + 2.0,
+                w: rescan_w,
+                h: 20.0,
+            };
+            let rescan_hov = rescan_r.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                rescan_r.x,
+                rescan_r.y,
+                rescan_r.w,
+                rescan_r.h,
+                10.0,
+                rescan_hov,
+                false,
+                accent,
+            );
+            r.draw_text(
+                tr.display_refresh_btn,
+                rescan_r.x,
+                rescan_r.y,
+                rescan_r.w,
+                rescan_r.h,
+                family,
+                9.5 * fscale,
+                600,
+                Rgba::new(1.0, 1.0, 1.0, 0.84),
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: rescan_r,
+                action: WidgetAction::RefreshMonitors,
+            });
+
+            let panel_x = cx + pad_x;
+            let panel_y = cy + 44.0 * s + slide_dy;
+            let panel_w = (cw - pad_x - pad_r).max(160.0);
+            let panel_h = (ch - 44.0 * s - nav_strip_h - 8.0 * s).max(120.0);
+            r.draw_liquid_glass_panel(
+                panel_x,
+                panel_y,
+                panel_w,
+                panel_h,
+                16.0 * s,
+                neutral_glass,
+                self.config.specular_intensity,
+            );
+
+            let inner_x = panel_x + 10.0;
+            let inner_w = (panel_w - 20.0).max(120.0);
+            let mut y = panel_y + 9.0;
+
+            if self.monitors.is_empty() {
+                r.draw_text(
+                    tr.display_no_monitors,
+                    inner_x,
+                    panel_y + panel_h * 0.42,
+                    inner_w,
+                    24.0,
+                    family,
+                    12.0 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, 0.68),
+                    TextAlign::Center,
+                    crisp,
+                );
+                draw_page_dots(r, &mut self.widgets, ExpandedPanel::Display);
+                return;
+            }
+
+            // Row 1: Per-Monitor Tabs (Monitor 1 | Monitor 2 | ...) with smooth sliding highlight
+            let mon_count = self.monitors.len().min(4);
+            let m_tab_h = 24.0;
+            r.fill_rounded_rect(
+                inner_x,
+                y,
+                inner_w,
+                m_tab_h,
+                12.0,
+                Rgba::new(1.0, 1.0, 1.0, 0.08),
+            );
+            let m_seg_w = (inner_w - 4.0) / mon_count as f32;
+            let slide_m = self.mon_tab_anim.clamp(0.0, (mon_count.saturating_sub(1)) as f32);
+            r.fill_rounded_rect(
+                inner_x + 2.0 + slide_m * m_seg_w,
+                y + 2.0,
+                m_seg_w - 1.0,
+                m_tab_h - 4.0,
+                10.0,
+                accent.with_alpha(0.26),
+            );
+            r.draw_rounded_rect(
+                inner_x + 2.0 + slide_m * m_seg_w,
+                y + 2.0,
+                m_seg_w - 1.0,
+                m_tab_h - 4.0,
+                10.0,
+                0.9,
+                accent.with_alpha(0.58),
+            );
+            for (i, mon) in self.monitors.iter().take(mon_count).enumerate() {
+                let mr = RectF {
+                    x: inner_x + 2.0 + i as f32 * m_seg_w,
+                    y: y + 2.0,
+                    w: m_seg_w - 1.0,
+                    h: m_tab_h - 4.0,
+                };
+                let is_sel = i == self.selected_monitor_idx;
+                let lbl = if mon_count == 1 {
+                    format!(
+                        "{} · {}×{} {}Hz",
+                        mon.friendly_name, mon.current.width, mon.current.height, mon.current.hz
+                    )
+                } else {
+                    format!(
+                        "M{}{} · {}×{} {}Hz",
+                        mon.index,
+                        if mon.is_primary { "★" } else { "" },
+                        mon.current.width,
+                        mon.current.height,
+                        mon.current.hz
+                    )
+                };
+                r.draw_text(
+                    &lbl,
+                    mr.x + 4.0,
+                    mr.y,
+                    (mr.w - 8.0).max(20.0),
+                    mr.h,
+                    family,
+                    10.2 * fscale,
+                    if is_sel { 700 } else { 600 },
+                    if is_sel {
+                        Rgba::new(1.0, 1.0, 1.0, 0.98)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.72)
+                    },
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: mr,
+                    action: WidgetAction::SelectMonitor(i),
+                });
+            }
+            y += m_tab_h + 7.0;
+
+            // Optional 12s Safety Revert Banner
+            if let Some(ref rev) = self.display_revert {
+                let rem = rev
+                    .expires_at
+                    .saturating_duration_since(Instant::now())
+                    .as_secs();
+                let banner_h = 30.0;
+                let warn_col = Rgba::u8(250, 204, 21, 1.0);
+                r.fill_rounded_rect(inner_x, y, inner_w, banner_h, 11.0, warn_col.with_alpha(0.16));
+                r.draw_rounded_rect(inner_x, y, inner_w, banner_h, 11.0, 1.0, warn_col.with_alpha(0.55));
+                let msg = format!("{} ({}s)", rev.applied.format_summary(), rem.max(1));
+                r.draw_text(
+                    &msg,
+                    inner_x + 10.0,
+                    y,
+                    (inner_w - 134.0).max(60.0),
+                    banner_h,
+                    family,
+                    10.5 * fscale,
+                    700,
+                    Rgba::new(1.0, 1.0, 1.0, 0.96),
+                    TextAlign::Left,
+                    crisp,
+                );
+                let keep_r = RectF {
+                    x: inner_x + inner_w - 122.0,
+                    y: y + 4.0,
+                    w: 56.0,
+                    h: 22.0,
+                };
+                let rev_r = RectF {
+                    x: inner_x + inner_w - 62.0,
+                    y: y + 4.0,
+                    w: 56.0,
+                    h: 22.0,
+                };
+                r.draw_glass_pill_btn(
+                    keep_r.x,
+                    keep_r.y,
+                    keep_r.w,
+                    keep_r.h,
+                    11.0,
+                    keep_r.contains(self.mouse_x, self.mouse_y),
+                    true,
+                    accent,
+                );
+                r.draw_text(
+                    tr.display_keep,
+                    keep_r.x,
+                    keep_r.y,
+                    keep_r.w,
+                    keep_r.h,
+                    family,
+                    10.2 * fscale,
+                    700,
+                    Rgba::u8(52, 211, 153, 1.0),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: keep_r,
+                    action: WidgetAction::KeepDisplayChange,
+                });
+                r.draw_glass_pill_btn(
+                    rev_r.x,
+                    rev_r.y,
+                    rev_r.w,
+                    rev_r.h,
+                    11.0,
+                    rev_r.contains(self.mouse_x, self.mouse_y),
+                    false,
+                    accent,
+                );
+                r.draw_text(
+                    tr.display_revert,
+                    rev_r.x,
+                    rev_r.y,
+                    rev_r.w,
+                    rev_r.h,
+                    family,
+                    10.2 * fscale,
+                    600,
+                    Rgba::u8(248, 113, 113, 0.98),
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: rev_r,
+                    action: WidgetAction::RevertDisplayChange,
+                });
+                y += banner_h + 6.0;
+            } else if let Some((ref err, _)) = self.display_status_error {
+                r.draw_text(
+                    err,
+                    inner_x,
+                    y,
+                    inner_w,
+                    16.0,
+                    family,
+                    10.0 * fscale,
+                    600,
+                    Rgba::u8(248, 113, 113, 0.96),
+                    TextAlign::Left,
+                    crisp,
+                );
+                y += 18.0;
+            }
+
+            // Row 2: Controls Strip — View Toggle (Quick Presets / All Modes) + Scaling Selector (Auto / Stretch / Bars)
+            let ctrl_h = 22.0;
+            let mode_btn_w = 104.0;
+            let mode_btn = RectF {
+                x: inner_x,
+                y,
+                w: mode_btn_w,
+                h: ctrl_h,
+            };
+            let mode_hov = mode_btn.contains(self.mouse_x, self.mouse_y);
+            r.draw_glass_pill_btn(
+                mode_btn.x,
+                mode_btn.y,
+                mode_btn.w,
+                mode_btn.h,
+                11.0,
+                mode_hov,
+                self.display_show_all_modes,
+                accent,
+            );
+            r.draw_text(
+                if self.display_show_all_modes {
+                    tr.display_quick_presets
+                } else {
+                    tr.display_all_modes
+                },
+                mode_btn.x,
+                mode_btn.y,
+                mode_btn.w,
+                mode_btn.h,
+                family,
+                10.0 * fscale,
+                600,
+                if self.display_show_all_modes {
+                    accent
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.92)
+                },
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: mode_btn,
+                action: WidgetAction::ToggleDisplayAllModes,
+            });
+
+            // Scaling pills on right: Stretch (4:3 FPS!) | Bars | Auto
+            let sc_items = [
+                (DisplayScaling::Stretch, tr.display_scaling_stretch),
+                (DisplayScaling::Center, tr.display_scaling_center),
+                (DisplayScaling::Default, tr.display_scaling_default),
+            ];
+            let sc_w = 56.0;
+            let mut sc_x = inner_x + inner_w - (sc_w * 3.0 + 8.0);
+            for (sc, lbl) in sc_items {
+                let sr = RectF {
+                    x: sc_x,
+                    y,
+                    w: sc_w,
+                    h: ctrl_h,
+                };
+                let act = self.display_scaling == sc;
+                r.draw_glass_pill_btn(
+                    sr.x,
+                    sr.y,
+                    sr.w,
+                    sr.h,
+                    11.0,
+                    sr.contains(self.mouse_x, self.mouse_y),
+                    act,
+                    accent,
+                );
+                r.draw_text(
+                    lbl,
+                    sr.x,
+                    sr.y,
+                    sr.w,
+                    sr.h,
+                    family,
+                    9.8 * fscale,
+                    if act { 700 } else { 600 },
+                    if act {
+                        accent
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.78)
+                    },
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: sr,
+                    action: WidgetAction::SetDisplayScaling(sc),
+                });
+                sc_x += sc_w + 4.0;
+            }
+            y += ctrl_h + 7.0;
+
+            let mon_clone = self.monitors[self.selected_monitor_idx].clone();
+            let dev_name = mon_clone.device_name.clone();
+            let cur_mode = mon_clone.current;
+            let cur_scaling = self.display_scaling;
+
+            if !self.display_show_all_modes {
+                // Quick Gaming Presets Grid (2 columns × up to 3 rows, instant 1-click switch!)
+                let cols = 2usize;
+                let gap_x = 8.0;
+                let gap_y = 7.0;
+                let card_w = (inner_w - gap_x) * 0.5;
+                let card_h = 39.0;
+                for (i, preset) in mon_clone.quick_presets.iter().take(6).enumerate() {
+                    let col = i % cols;
+                    let row = i / cols;
+                    let cx_p = inner_x + col as f32 * (card_w + gap_x);
+                    let cy_p = y + row as f32 * (card_h + gap_y);
+                    if cy_p + card_h > panel_y + panel_h - 4.0 {
+                        break;
+                    }
+                    let pr = RectF {
+                        x: cx_p,
+                        y: cy_p,
+                        w: card_w,
+                        h: card_h,
+                    };
+                    let is_active = cur_mode.same_geometry_hz(preset);
+                    let hov = pr.contains(self.mouse_x, self.mouse_y);
+                    r.fill_rounded_rect(
+                        pr.x,
+                        pr.y,
+                        pr.w,
+                        pr.h,
+                        11.0,
+                        if is_active {
+                            accent.with_alpha(0.22)
+                        } else if hov {
+                            Rgba::new(1.0, 1.0, 1.0, 0.16)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.08)
+                        },
+                    );
+                    r.draw_rounded_rect(
+                        pr.x,
+                        pr.y,
+                        pr.w,
+                        pr.h,
+                        11.0,
+                        if is_active { 1.25 } else { 0.85 },
+                        if is_active {
+                            accent.with_alpha(0.82)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, if hov { 0.34 } else { 0.16 })
+                        },
+                    );
+
+                    // Active dot + Resolution text
+                    let res_txt = format!("{}×{}", preset.width, preset.height);
+                    let text_x = if is_active {
+                        r.fill_circle(pr.x + 11.0, pr.y + 13.5, 3.0, accent);
+                        pr.x + 19.0
+                    } else {
+                        pr.x + 10.0
+                    };
+                    r.draw_text(
+                        &res_txt,
+                        text_x,
+                        pr.y + 4.0,
+                        pr.w - 64.0,
+                        18.0,
+                        family,
+                        12.0 * fscale,
+                        700,
+                        Rgba::new(1.0, 1.0, 1.0, 0.98),
+                        TextAlign::Left,
+                        crisp,
+                    );
+
+                    // Aspect Ratio Badge (4:3 highlighted in vibrant violet, 16:9 in accent, 16:10 in amber)
+                    let aspect = preset.aspect_label();
+                    let badge_col = match aspect.as_str() {
+                        "4:3" => Rgba::u8(167, 139, 250, 1.0),
+                        "16:10" => Rgba::u8(251, 146, 60, 1.0),
+                        "5:4" => Rgba::u8(244, 114, 182, 1.0),
+                        "21:9" | "32:9" => Rgba::u8(52, 211, 153, 1.0),
+                        _ => accent,
+                    };
+                    let bw = 38.0;
+                    r.fill_rounded_rect(
+                        pr.x + pr.w - bw - 8.0,
+                        pr.y + 5.0,
+                        bw,
+                        16.0,
+                        8.0,
+                        badge_col.with_alpha(0.24),
+                    );
+                    r.draw_text(
+                        &aspect,
+                        pr.x + pr.w - bw - 8.0,
+                        pr.y + 5.0,
+                        bw,
+                        16.0,
+                        family,
+                        9.4 * fscale,
+                        700,
+                        badge_col,
+                        TextAlign::Center,
+                        crisp,
+                    );
+
+                    // Sub-line: Refresh Rate + Native/Stretched tag
+                    let tag = if preset.width == mon_clone.native.width
+                        && preset.height == mon_clone.native.height
+                    {
+                        format!("{}Hz · Native", preset.hz)
+                    } else {
+                        let sc_eff = if cur_scaling == DisplayScaling::Default {
+                            preset.scaling
+                        } else {
+                            cur_scaling
+                        };
+                        match sc_eff {
+                            DisplayScaling::Stretch => {
+                                format!("{}Hz · {}", preset.hz, tr.display_scaling_stretch)
+                            }
+                            DisplayScaling::Center => {
+                                format!("{}Hz · {}", preset.hz, tr.display_scaling_center)
+                            }
+                            DisplayScaling::Default => format!("{}Hz", preset.hz),
+                        }
+                    };
+                    r.draw_text(
+                        &tag,
+                        pr.x + 10.0,
+                        pr.y + 21.0,
+                        pr.w - 20.0,
+                        14.0,
+                        family,
+                        9.8 * fscale,
+                        600,
+                        if is_active {
+                            accent.with_alpha(0.95)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.62)
+                        },
+                        TextAlign::Left,
+                        crisp,
+                    );
+
+                    let mut target_mode = *preset;
+                    if target_mode.width != mon_clone.native.width
+                        || target_mode.height != mon_clone.native.height
+                    {
+                        target_mode.scaling = cur_scaling;
+                    }
+                    self.widgets.push(HitItem {
+                        rect: pr,
+                        action: WidgetAction::ApplyDisplayMode {
+                            device_name: dev_name.clone(),
+                            mode: target_mode,
+                        },
+                    });
+                }
+            } else {
+                // All Resolutions Mode: Aspect Ratio filter + Hz filter + scrollable list with ★ Pin
+                let aspects = [
+                    (AspectFilter::All, "All"),
+                    (AspectFilter::Ratio16x9, "16:9"),
+                    (AspectFilter::Ratio4x3, "4:3"),
+                    (AspectFilter::Ratio16x10, "16:10"),
+                    (AspectFilter::Ratio21x9, "21:9"),
+                ];
+                let mut ax = inner_x;
+                for (af, lbl) in aspects {
+                    let aw = if af == AspectFilter::All { 34.0 } else { 42.0 };
+                    let ar = RectF {
+                        x: ax,
+                        y,
+                        w: aw,
+                        h: 19.0,
+                    };
+                    let act = self.display_aspect_filter == af;
+                    r.draw_glass_pill_btn(
+                        ar.x,
+                        ar.y,
+                        ar.w,
+                        ar.h,
+                        9.5,
+                        ar.contains(self.mouse_x, self.mouse_y),
+                        act,
+                        accent,
+                    );
+                    r.draw_text(
+                        lbl,
+                        ar.x,
+                        ar.y,
+                        ar.w,
+                        ar.h,
+                        family,
+                        9.5 * fscale,
+                        if act { 700 } else { 600 },
+                        if act {
+                            accent
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.78)
+                        },
+                        TextAlign::Center,
+                        crisp,
+                    );
+                    self.widgets.push(HitItem {
+                        rect: ar,
+                        action: WidgetAction::SetDisplayAspectFilter(af),
+                    });
+                    ax += aw + 4.0;
+                }
+
+                // Dynamic Hz filter pills on right side of aspect bar
+                let hzs = mon_clone.available_hz_for(None);
+                let mut hx = inner_x + inner_w;
+                for &hz in hzs.iter().take(4) {
+                    let hw = 42.0;
+                    hx -= hw;
+                    if hx < ax + 4.0 {
+                        break;
+                    }
+                    let hr = RectF {
+                        x: hx,
+                        y,
+                        w: hw,
+                        h: 19.0,
+                    };
+                    let act = self.display_hz_filter == Some(hz);
+                    r.draw_glass_pill_btn(
+                        hr.x,
+                        hr.y,
+                        hr.w,
+                        hr.h,
+                        9.5,
+                        hr.contains(self.mouse_x, self.mouse_y),
+                        act,
+                        accent,
+                    );
+                    r.draw_text(
+                        &format!("{hz}Hz"),
+                        hr.x,
+                        hr.y,
+                        hr.w,
+                        hr.h,
+                        family,
+                        9.2 * fscale,
+                        if act { 700 } else { 600 },
+                        if act {
+                            accent
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.75)
+                        },
+                        TextAlign::Center,
+                        crisp,
+                    );
+                    self.widgets.push(HitItem {
+                        rect: hr,
+                        action: WidgetAction::SetDisplayHzFilter(if act { None } else { Some(hz) }),
+                    });
+                    hx -= 3.0;
+                }
+                y += 25.0;
+
+                // Scrollable mode list
+                let list_y = y;
+                let list_h = (panel_y + panel_h - list_y - 6.0).max(40.0);
+                let filtered = mon_clone
+                    .filtered_modes(self.display_aspect_filter, self.display_hz_filter);
+                let row_h = 27.0;
+                let total_list_h = filtered.len() as f32 * (row_h + 4.0);
+                self.display_max_scroll = (total_list_h - list_h).max(0.0);
+                if self.display_target_scroll_y > self.display_max_scroll {
+                    self.display_target_scroll_y = self.display_max_scroll;
+                }
+                if self.display_scroll_y > self.display_max_scroll {
+                    self.display_scroll_y = self.display_max_scroll;
+                }
+
+                r.push_rect_clip(inner_x, list_y, inner_w, list_h);
+                let mut ry = list_y - self.display_scroll_y;
+                for m in filtered {
+                    if ry + row_h > list_y && ry < list_y + list_h {
+                        let rr = RectF {
+                            x: inner_x,
+                            y: ry,
+                            w: inner_w - 30.0,
+                            h: row_h,
+                        };
+                        let is_act = cur_mode.same_geometry_hz(&m);
+                        let hov = rr.contains(self.mouse_x, self.mouse_y);
+                        r.fill_rounded_rect(
+                            rr.x,
+                            rr.y,
+                            rr.w,
+                            rr.h,
+                            8.0,
+                            if is_act {
+                                accent.with_alpha(0.22)
+                            } else if hov {
+                                Rgba::new(1.0, 1.0, 1.0, 0.14)
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.06)
+                            },
+                        );
+                        r.draw_text(
+                            &m.format_summary(),
+                            rr.x + 10.0,
+                            rr.y,
+                            rr.w - 20.0,
+                            rr.h,
+                            family,
+                            11.0 * fscale,
+                            if is_act { 700 } else { 600 },
+                            if is_act {
+                                accent
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.94)
+                            },
+                            TextAlign::Left,
+                            crisp,
+                        );
+                        let mut target_m = m;
+                        if target_m.width != mon_clone.native.width
+                            || target_m.height != mon_clone.native.height
+                        {
+                            target_m.scaling = cur_scaling;
+                        }
+                        self.widgets.push(HitItem {
+                            rect: rr,
+                            action: WidgetAction::ApplyDisplayMode {
+                                device_name: dev_name.clone(),
+                                mode: target_m,
+                            },
+                        });
+
+                        // Pin button (★) to save custom gaming preset
+                        let pin_r = RectF {
+                            x: inner_x + inner_w - 26.0,
+                            y: ry + 2.0,
+                            w: 24.0,
+                            h: row_h - 4.0,
+                        };
+                        let pinned = self.config.display_presets.iter().any(|p| {
+                            p.device_name.eq_ignore_ascii_case(&dev_name)
+                                && p.width == m.width
+                                && p.height == m.height
+                                && p.hz == m.hz
+                        });
+                        r.draw_glass_pill_btn(
+                            pin_r.x,
+                            pin_r.y,
+                            pin_r.w,
+                            pin_r.h,
+                            7.0,
+                            pin_r.contains(self.mouse_x, self.mouse_y),
+                            pinned,
+                            accent,
+                        );
+                        r.draw_text(
+                            if pinned { "★" } else { "☆" },
+                            pin_r.x,
+                            pin_r.y,
+                            pin_r.w,
+                            pin_r.h,
+                            family,
+                            11.0 * fscale,
+                            700,
+                            if pinned {
+                                Rgba::u8(250, 204, 21, 1.0)
+                            } else {
+                                Rgba::new(1.0, 1.0, 1.0, 0.65)
+                            },
+                            TextAlign::Center,
+                            crisp,
+                        );
+                        self.widgets.push(HitItem {
+                            rect: pin_r,
+                            action: WidgetAction::TogglePinDisplayPreset {
+                                device_name: dev_name.clone(),
+                                mode: target_m,
+                            },
+                        });
+                    }
+                    ry += row_h + 4.0;
+                }
+                r.pop_rect_clip();
+            }
+
+            draw_page_dots(r, &mut self.widgets, ExpandedPanel::Display);
+            return;
+        }
+
+        // -------------------------------------------------------------------
+        // PANEL: EVKEY-STYLE VIETNAMESE IME QUICK CONTROL CENTER
+        // -------------------------------------------------------------------
+        if self.expanded_panel == ExpandedPanel::Ime {
+            let hdr_txt = tr.ime_title.to_uppercase();
+            let hdr_w = (r.measure_text_width(&hdr_txt, family, 10.0 * fscale, 700).ceil() + 20.0)
+                .clamp(84.0, 190.0);
+            r.draw_glass_pill_btn(art_x, art_y + 2.0, hdr_w, 20.0, 10.0, false, false, accent);
+            r.draw_text(
+                &hdr_txt,
+                art_x,
+                art_y + 2.0,
+                hdr_w,
+                20.0,
+                family,
+                10.0 * fscale,
+                700,
+                accent,
+                TextAlign::Center,
+                crisp,
+            );
+
+            // Live Hotkey badge next to header
+            let hk_txt = match self.config.ime_hotkey.as_str() {
+                "alt-z" => "Alt+Z",
+                "off" => "Manual",
+                _ => "Ctrl+Shift",
+            };
+            let hk_w = 62.0;
+            r.fill_rounded_rect(
+                art_x + hdr_w + 6.0,
+                art_y + 3.0,
+                hk_w,
+                18.0,
+                9.0,
+                Rgba::new(1.0, 1.0, 1.0, 0.09),
+            );
+            r.draw_text(
+                hk_txt,
+                art_x + hdr_w + 6.0,
+                art_y + 3.0,
+                hk_w,
+                18.0,
+                family,
+                9.5 * fscale,
+                600,
+                Rgba::new(1.0, 1.0, 1.0, 0.68),
+                TextAlign::Center,
+                crisp,
+            );
+
+            let panel_x = cx + pad_x;
+            let panel_y = cy + 44.0 * s + slide_dy;
+            let panel_w = (cw - pad_x - pad_r).max(160.0);
+            let panel_h = (ch - 44.0 * s - nav_strip_h - 8.0 * s).max(120.0);
+            r.draw_liquid_glass_panel(
+                panel_x,
+                panel_y,
+                panel_w,
+                panel_h,
+                16.0 * s,
+                neutral_glass,
+                self.config.specular_intensity,
+            );
+
+            let ix = panel_x + 12.0;
+            let iw = (panel_w - 24.0).max(120.0);
+            let mut y = panel_y + 10.0;
+
+            // Row 1: Master Power Pill + Big VI / EN Segmented Switcher
+            let pwr_w = 64.0;
+            let pwr_r = RectF {
+                x: ix,
+                y,
+                w: pwr_w,
+                h: 32.0,
+            };
+            let enabled = self.config.ime_enabled;
+            let em_col = Rgba::u8(52, 211, 153, 1.0);
+            r.fill_rounded_rect(
+                pwr_r.x,
+                pwr_r.y,
+                pwr_r.w,
+                pwr_r.h,
+                16.0,
+                if enabled {
+                    em_col.with_alpha(0.24)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.09)
+                },
+            );
+            r.draw_rounded_rect(
+                pwr_r.x,
+                pwr_r.y,
+                pwr_r.w,
+                pwr_r.h,
+                16.0,
+                1.1,
+                if enabled {
+                    em_col.with_alpha(0.75)
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.22)
+                },
+            );
+            r.draw_text(
+                if enabled { "ON" } else { "OFF" },
+                pwr_r.x,
+                pwr_r.y,
+                pwr_r.w,
+                pwr_r.h,
+                family,
+                11.5 * fscale,
+                700,
+                if enabled {
+                    em_col
+                } else {
+                    Rgba::new(1.0, 1.0, 1.0, 0.65)
+                },
+                TextAlign::Center,
+                crisp,
+            );
+            self.widgets.push(HitItem {
+                rect: pwr_r,
+                action: WidgetAction::ToggleImeEnabled,
+            });
+
+            // Giant VI / EN toggle pill
+            let seg_x = ix + pwr_w + 8.0;
+            let seg_w_total = (iw - pwr_w - 8.0).max(120.0);
+            r.fill_rounded_rect(
+                seg_x,
+                y,
+                seg_w_total,
+                32.0,
+                16.0,
+                Rgba::new(1.0, 1.0, 1.0, 0.08),
+            );
+            let half_w = (seg_w_total - 6.0) * 0.5;
+            for (idx, (is_vi_btn, lbl)) in [(true, tr.ime_mode_vi), (false, tr.ime_mode_en)]
+                .iter()
+                .enumerate()
+            {
+                let br = RectF {
+                    x: seg_x + 3.0 + idx as f32 * half_w,
+                    y: y + 3.0,
+                    w: half_w,
+                    h: 26.0,
+                };
+                let active = enabled && self.config.ime_vietnamese == *is_vi_btn;
+                let hov = br.contains(self.mouse_x, self.mouse_y);
+                let col = if *is_vi_btn { em_col } else { accent };
+                if active || hov {
+                    r.fill_rounded_rect(
+                        br.x,
+                        br.y,
+                        br.w,
+                        br.h,
+                        13.0,
+                        if active {
+                            col.with_alpha(0.28)
+                        } else {
+                            Rgba::new(1.0, 1.0, 1.0, 0.12)
+                        },
+                    );
+                    if active {
+                        r.draw_rounded_rect(
+                            br.x,
+                            br.y,
+                            br.w,
+                            br.h,
+                            13.0,
+                            1.0,
+                            col.with_alpha(0.70),
+                        );
+                    }
+                }
+                r.draw_text(
+                    lbl,
+                    br.x,
+                    br.y,
+                    br.w,
+                    br.h,
+                    family,
+                    11.2 * fscale,
+                    if active { 700 } else { 600 },
+                    if active {
+                        Rgba::new(1.0, 1.0, 1.0, 0.99)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.68)
+                    },
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: br,
+                    action: WidgetAction::SetImeVietnamese(*is_vi_btn),
+                });
+            }
+            y += 40.0;
+
+            // Row 2: Input Method Pills (Telex | VNI | Simple Telex)
+            let methods = [
+                ("telex", "Telex"),
+                ("vni", "VNI"),
+                ("simple-telex", "Simple Telex"),
+            ];
+            let mw = (iw - 12.0) / 3.0;
+            for (i, (code, lbl)) in methods.iter().enumerate() {
+                let mr = RectF {
+                    x: ix + i as f32 * (mw + 6.0),
+                    y,
+                    w: mw,
+                    h: 25.0,
+                };
+                let act = self.config.ime_method == *code;
+                r.draw_glass_pill_btn(
+                    mr.x,
+                    mr.y,
+                    mr.w,
+                    mr.h,
+                    12.5,
+                    mr.contains(self.mouse_x, self.mouse_y),
+                    act,
+                    accent,
+                );
+                r.draw_text(
+                    lbl,
+                    mr.x,
+                    mr.y,
+                    mr.w,
+                    mr.h,
+                    family,
+                    10.8 * fscale,
+                    if act { 700 } else { 600 },
+                    if act {
+                        accent
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.84)
+                    },
+                    TextAlign::Center,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: mr,
+                    action: WidgetAction::SetImeMethod(code),
+                });
+            }
+            y += 33.0;
+
+            // Row 3: 2x2 EVKey Smart Feature Chips
+            let chips: [(&str, bool, WidgetAction); 4] = [
+                (
+                    tr.ime_modern_title,
+                    self.config.ime_modern_tone,
+                    WidgetAction::ToggleImeModernTone,
+                ),
+                (
+                    tr.ime_restore_title,
+                    self.config.ime_auto_restore,
+                    WidgetAction::ToggleImeAutoRestore,
+                ),
+                (
+                    tr.ime_browser_fix_title,
+                    self.config.ime_fix_browser,
+                    WidgetAction::ToggleImeFixBrowser,
+                ),
+                (
+                    tr.ime_game_off_title,
+                    self.config.ime_auto_disable_fullscreen,
+                    WidgetAction::ToggleImeAutoDisableFullscreen,
+                ),
+            ];
+            let cw_chip = (iw - 8.0) * 0.5;
+            let ch_chip = 26.0;
+            for (i, (lbl, on, act)) in chips.into_iter().enumerate() {
+                let col = i % 2;
+                let row = i / 2;
+                let cr = RectF {
+                    x: ix + col as f32 * (cw_chip + 8.0),
+                    y: y + row as f32 * (ch_chip + 6.0),
+                    w: cw_chip,
+                    h: ch_chip,
+                };
+                let hov = cr.contains(self.mouse_x, self.mouse_y);
+                r.fill_rounded_rect(
+                    cr.x,
+                    cr.y,
+                    cr.w,
+                    cr.h,
+                    10.0,
+                    if on {
+                        accent.with_alpha(0.18)
+                    } else if hov {
+                        Rgba::new(1.0, 1.0, 1.0, 0.13)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.06)
+                    },
+                );
+                r.draw_rounded_rect(
+                    cr.x,
+                    cr.y,
+                    cr.w,
+                    cr.h,
+                    10.0,
+                    0.9,
+                    if on {
+                        accent.with_alpha(0.55)
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.14)
+                    },
+                );
+                r.fill_circle(
+                    cr.x + 12.0,
+                    cr.y + cr.h * 0.5,
+                    3.2,
+                    if on {
+                        em_col
+                    } else {
+                        Rgba::new(1.0, 1.0, 1.0, 0.28)
+                    },
+                );
+                r.draw_text(
+                    lbl,
+                    cr.x + 21.0,
+                    cr.y,
+                    (cr.w - 26.0).max(40.0),
+                    cr.h,
+                    family,
+                    10.0 * fscale,
+                    600,
+                    Rgba::new(1.0, 1.0, 1.0, if on { 0.96 } else { 0.64 }),
+                    TextAlign::Left,
+                    crisp,
+                );
+                self.widgets.push(HitItem {
+                    rect: cr,
+                    action: act,
+                });
+            }
+
+            draw_page_dots(r, &mut self.widgets, ExpandedPanel::Ime);
+            return;
+        }
+
+        // Alternate expanded pages (scrolled vertically via mouse wheel or clicked in bottom Quick-Nav): Focus, Shelf, System Monitor!
         // Drawn cleanly WITHOUT album art underneath and with neutral Liquid Glass surfaces!
         if self.expanded_panel == ExpandedPanel::Focus {
             let hdr_txt = tr.focus_title.to_uppercase();
@@ -4528,9 +6481,9 @@ impl UiState {
             );
 
             let panel_x = cx + pad_x;
-            let panel_y = cy + 48.0 * s;
+            let panel_y = cy + 48.0 * s + slide_dy;
             let panel_w = (cw - pad_x - pad_r).max(120.0);
-            let panel_h = (ch - 62.0 * s).max(96.0);
+            let panel_h = (ch - 56.0 * s - nav_strip_h).max(96.0);
             r.draw_liquid_glass_panel(
                 panel_x,
                 panel_y,
@@ -4740,9 +6693,9 @@ impl UiState {
             }
 
             let panel_x = cx + pad_x;
-            let panel_y = cy + 48.0 * s;
+            let panel_y = cy + 48.0 * s + slide_dy;
             let panel_w = (cw - pad_x - pad_r).max(120.0);
-            let panel_h = (ch - 62.0 * s).max(96.0);
+            let panel_h = (ch - 56.0 * s - nav_strip_h).max(96.0);
             r.draw_liquid_glass_panel(
                 panel_x,
                 panel_y,
@@ -4895,9 +6848,9 @@ impl UiState {
             );
 
             let panel_x = cx + pad_x;
-            let panel_y = cy + 48.0 * s;
+            let panel_y = cy + 48.0 * s + slide_dy;
             let panel_w = (cw - pad_x - pad_r).max(120.0);
-            let panel_h = (ch - 62.0 * s).max(96.0);
+            let panel_h = (ch - 56.0 * s - nav_strip_h).max(96.0);
             r.draw_liquid_glass_panel(
                 panel_x,
                 panel_y,
@@ -6172,50 +8125,72 @@ impl UiState {
             action: WidgetAction::CollapseAll,
         });
 
-        // Row 2: 3 Clean Tabs (Engine / Glass / Island)
+        // Row 2: 4 Clean Tabs (Engine / Glass / Island / IME & Display) with silky sliding indicator
         let nav_y = cy + 50.0;
         let nav_h = 30.0;
         r.fill_rounded_rect(inner_x, nav_y, inner_w, nav_h, 15.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
+        r.draw_rounded_rect(inner_x, nav_y, inner_w, nav_h, 15.0, 0.75, Rgba::new(1.0, 1.0, 1.0, 0.14));
         let tabs = [
             (StudioTab::Engine, tr.tab_engine),
             (StudioTab::Glass, tr.tab_glass),
             (StudioTab::Island, tr.tab_island),
+            (StudioTab::Tools, tr.tab_tools),
         ];
-        let tab_w = (inner_w - 8.0) / 3.0;
+        let tab_w = (inner_w - 8.0) / 4.0;
+        // Smooth sliding active tab capsule
+        let slide_idx = self.studio_tab_anim.clamp(0.0, 3.0);
+        let ind_x = inner_x + 4.0 + slide_idx * tab_w;
+        r.fill_rounded_rect(
+            ind_x,
+            nav_y + 3.0,
+            tab_w - 2.0,
+            nav_h - 6.0,
+            12.0,
+            accent.with_alpha(0.24),
+        );
+        r.draw_rounded_rect(
+            ind_x,
+            nav_y + 3.0,
+            tab_w - 2.0,
+            nav_h - 6.0,
+            12.0,
+            0.9,
+            accent.with_alpha(0.55),
+        );
         for (i, (tab, label)) in tabs.iter().enumerate() {
-            let tr = RectF {
+            let tr_rect = RectF {
                 x: inner_x + 4.0 + i as f32 * tab_w,
                 y: nav_y + 3.0,
                 w: tab_w - 2.0,
                 h: nav_h - 6.0,
             };
             let active = self.studio_tab == *tab;
-            let hov = tr.contains(self.mouse_x, self.mouse_y);
-            if active || hov {
+            let hov = tr_rect.contains(self.mouse_x, self.mouse_y);
+            if !active && hov {
                 r.fill_rounded_rect(
-                    tr.x,
-                    tr.y,
-                    tr.w,
-                    tr.h,
+                    tr_rect.x,
+                    tr_rect.y,
+                    tr_rect.w,
+                    tr_rect.h,
                     12.0,
-                    Rgba::new(1.0, 1.0, 1.0, if active { 0.24 } else { 0.10 }),
+                    Rgba::new(1.0, 1.0, 1.0, 0.10),
                 );
             }
             r.draw_text(
                 label,
-                tr.x,
-                tr.y,
-                tr.w,
-                tr.h,
+                tr_rect.x,
+                tr_rect.y,
+                tr_rect.w,
+                tr_rect.h,
                 family,
-                12.0 * fscale,
-                600,
+                11.3 * fscale,
+                if active { 700 } else { 600 },
                 Rgba::new(1.0, 1.0, 1.0, if active { 1.0 } else { 0.76 }),
                 TextAlign::Center,
                 crisp,
             );
             self.widgets.push(HitItem {
-                rect: tr,
+                rect: tr_rect,
                 action: WidgetAction::SelectTab(*tab),
             });
         }
@@ -7570,12 +9545,255 @@ impl UiState {
                 }
                 y += rrow_h + 6.0;
             }
+            StudioTab::Tools => {
+                // Section 1: EVKey-style Vietnamese Typing Engine
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.ime_enable_title,
+                    tr.ime_enable_sub,
+                    self.config.ime_enabled,
+                    WidgetAction::ToggleImeEnabled,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+                let cur_method = self.config.ime_method.clone();
+                y = self.draw_pills_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.ime_method_title,
+                    tr.ime_method_sub,
+                    &[
+                        ("Telex", cur_method == "telex", WidgetAction::SetImeMethod("telex")),
+                        ("VNI", cur_method == "vni", WidgetAction::SetImeMethod("vni")),
+                        (
+                            "Simple",
+                            cur_method == "simple-telex",
+                            WidgetAction::SetImeMethod("simple-telex"),
+                        ),
+                    ],
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+                let cur_hk = self.config.ime_hotkey.clone();
+                y = self.draw_pills_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.ime_hotkey_title,
+                    tr.ime_hotkey_sub,
+                    &[
+                        (
+                            "Ctrl+Shift",
+                            cur_hk == "ctrl-shift",
+                            WidgetAction::SetImeHotkey("ctrl-shift"),
+                        ),
+                        ("Alt+Z", cur_hk == "alt-z", WidgetAction::SetImeHotkey("alt-z")),
+                        ("Off", cur_hk == "off", WidgetAction::SetImeHotkey("off")),
+                    ],
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.ime_modern_title,
+                    tr.ime_modern_sub,
+                    self.config.ime_modern_tone,
+                    WidgetAction::ToggleImeModernTone,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.ime_free_title,
+                    tr.ime_free_sub,
+                    self.config.ime_free_tone,
+                    WidgetAction::ToggleImeFreeTone,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.ime_restore_title,
+                    tr.ime_restore_sub,
+                    self.config.ime_auto_restore,
+                    WidgetAction::ToggleImeAutoRestore,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.ime_browser_fix_title,
+                    tr.ime_browser_fix_sub,
+                    self.config.ime_fix_browser,
+                    WidgetAction::ToggleImeFixBrowser,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.ime_game_off_title,
+                    tr.ime_game_off_sub,
+                    self.config.ime_auto_disable_fullscreen,
+                    WidgetAction::ToggleImeAutoDisableFullscreen,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.ime_badge_title,
+                    tr.ime_badge_sub,
+                    self.config.ime_show_badge,
+                    WidgetAction::ToggleImeShowBadge,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+
+                // Section 2: Per-Monitor Gaming Display Switcher
+                y = self.draw_toggle_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.display_confirm_title,
+                    tr.display_confirm_sub,
+                    self.config.display_confirm_revert,
+                    WidgetAction::ToggleDisplayConfirmRevert,
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+                let cur_sc = self.config.display_default_scaling.clone();
+                y = self.draw_pills_row(
+                    r,
+                    inner_x,
+                    y,
+                    row_w,
+                    view_y,
+                    view_h,
+                    tr.display_scaling_title,
+                    tr.display_scaling_sub,
+                    &[
+                        (
+                            tr.display_scaling_stretch,
+                            cur_sc == "stretch",
+                            WidgetAction::SetDisplayDefaultScaling("stretch"),
+                        ),
+                        (
+                            tr.display_scaling_center,
+                            cur_sc == "center",
+                            WidgetAction::SetDisplayDefaultScaling("center"),
+                        ),
+                        (
+                            tr.display_scaling_default,
+                            cur_sc == "default",
+                            WidgetAction::SetDisplayDefaultScaling("default"),
+                        ),
+                    ],
+                    accent,
+                    family,
+                    fscale,
+                    base_w,
+                    crisp,
+                );
+            }
         }
 
         let content_h = y - start_y;
         self.max_scroll = (content_h - view_h).max(0.0);
+        if self.target_scroll_y > self.max_scroll {
+            self.target_scroll_y = self.max_scroll;
+        }
         if self.scroll_y > self.max_scroll {
             self.scroll_y = self.max_scroll;
+        }
+
+        // Sleek floating Liquid Glass scrollbar thumb when content overflows
+        if self.max_scroll > 2.0 {
+            let ratio = (view_h / content_h.max(1.0)).clamp(0.14, 0.85);
+            let thumb_h = (view_h * ratio).max(24.0);
+            let progress = (self.scroll_y / self.max_scroll).clamp(0.0, 1.0);
+            let thumb_y = view_y + (view_h - thumb_h) * progress;
+            r.fill_rounded_rect(
+                inner_x + inner_w - 3.5,
+                thumb_y,
+                3.0,
+                thumb_h,
+                1.5,
+                Rgba::new(1.0, 1.0, 1.0, 0.34),
+            );
         }
 
         r.pop_rect_clip();
@@ -7607,7 +9825,24 @@ impl UiState {
         if y + h <= view_y || y >= view_y + view_h {
             return y + h + 8.0;
         }
-        r.fill_rounded_rect(x, y, w, h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
+        let card_hov = RectF { x, y, w, h }.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            14.0,
+            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.11 } else { 0.08 }),
+        );
+        r.draw_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            14.0,
+            0.75,
+            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.18 } else { 0.11 }),
+        );
         let auto_w = (r.measure_text_width(auto_label, family, 11.0 * fscale, 600) + 18.0).max(48.0);
         let right_reserved = 86.0 + auto_w + 18.0;
         r.draw_text(
@@ -7734,7 +9969,24 @@ impl UiState {
         if y + h <= view_y || y >= view_y + view_h {
             return y + h + 8.0;
         }
-        r.fill_rounded_rect(x, y, w, h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
+        let card_hov = RectF { x, y, w, h }.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            14.0,
+            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.11 } else { 0.08 }),
+        );
+        r.draw_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            14.0,
+            0.75,
+            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.18 } else { 0.11 }),
+        );
 
         // Measure total pills width first so they NEVER wrap!
         let mut widths = [0.0f32; 8];
@@ -7857,7 +10109,24 @@ impl UiState {
         if y + h <= view_y || y >= view_y + view_h {
             return y + h + 8.0;
         }
-        r.fill_rounded_rect(x, y, w, h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
+        let card_hov = RectF { x, y, w, h }.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            14.0,
+            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.11 } else { 0.08 }),
+        );
+        r.draw_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            14.0,
+            0.75,
+            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.18 } else { 0.11 }),
+        );
 
         // 3 clean presets rendered in their own font: native Segoe Var + embedded Inter & Plus Jakarta Sans (SIL OFL)
         let presets = [
@@ -7990,7 +10259,24 @@ impl UiState {
         if y + h <= view_y || y >= view_y + view_h {
             return y + h + 8.0;
         }
-        r.fill_rounded_rect(x, y, w, h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
+        let card_hov = RectF { x, y, w, h }.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            14.0,
+            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.11 } else { 0.08 }),
+        );
+        r.draw_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            14.0,
+            0.75,
+            Rgba::new(1.0, 1.0, 1.0, if card_hov { 0.18 } else { 0.11 }),
+        );
         r.draw_text(
             title,
             x + 12.0,
@@ -8081,7 +10367,25 @@ impl UiState {
         if y + h <= view_y || y >= view_y + view_h {
             return y + h + 8.0;
         }
-        r.fill_rounded_rect(x, y, w, h, 14.0, Rgba::new(1.0, 1.0, 1.0, 0.08));
+        let row_r = RectF { x, y, w, h };
+        let row_hov = row_r.contains(self.mouse_x, self.mouse_y);
+        r.fill_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            14.0,
+            Rgba::new(1.0, 1.0, 1.0, if row_hov { 0.11 } else { 0.08 }),
+        );
+        r.draw_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            14.0,
+            0.75,
+            Rgba::new(1.0, 1.0, 1.0, if row_hov { 0.18 } else { 0.11 }),
+        );
         r.draw_text(
             title,
             x + 12.0,
@@ -8115,20 +10419,52 @@ impl UiState {
             w: 38.0,
             h: 22.0,
         };
-        r.fill_rounded_rect(
+
+        // Smooth animated toggle knob travel (0.0 = OFF .. 1.0 = ON)
+        let tid: u32 = {
+            let mut h_val = 2166136261u32;
+            for b in title.bytes() {
+                h_val ^= b as u32;
+                h_val = h_val.wrapping_mul(16777619);
+            }
+            h_val
+        };
+        let target_t = if on { 1.0f32 } else { 0.0f32 };
+        let anim_t = if self.config.reduce_motion {
+            self.toggle_anims.insert(tid, target_t);
+            target_t
+        } else {
+            let cur = *self.toggle_anims.entry(tid).or_insert(target_t);
+            let next = cur + (target_t - cur) * 0.28;
+            let settled = if (next - target_t).abs() < 0.008 {
+                target_t
+            } else {
+                next
+            };
+            self.toggle_anims.insert(tid, settled);
+            settled
+        };
+
+        let track_col = Rgba::new(
+            1.0 + (accent.r - 1.0) * anim_t,
+            1.0 + (accent.g - 1.0) * anim_t,
+            1.0 + (accent.b - 1.0) * anim_t,
+            0.20 + (0.95 - 0.20) * anim_t,
+        );
+        r.fill_rounded_rect(sw.x, sw.y, sw.w, sw.h, 11.0, track_col);
+        r.draw_rounded_rect(
             sw.x,
             sw.y,
             sw.w,
             sw.h,
             11.0,
-            if on {
-                accent
-            } else {
-                Rgba::new(1.0, 1.0, 1.0, 0.22)
-            },
+            0.75,
+            Rgba::new(1.0, 1.0, 1.0, 0.16 + 0.20 * anim_t),
         );
-        let knob_x = if on { sw.x + 27.0 } else { sw.x + 11.0 };
-        r.fill_circle(knob_x, sw.y + 11.0, 8.5, Rgba::new(1.0, 1.0, 1.0, 0.98));
+        let knob_x = sw.x + 11.0 + 16.0 * anim_t;
+        // Subtle shadow + crisp white knob
+        r.fill_circle(knob_x, sw.y + 12.0, 8.6, Rgba::new(0.0, 0.0, 0.0, 0.20));
+        r.fill_circle(knob_x, sw.y + 11.0, 8.5, Rgba::new(1.0, 1.0, 1.0, 0.99));
 
         if sw.y + sw.h > view_y && sw.y < view_y + view_h {
             self.widgets.push(HitItem { rect: sw, action });
@@ -8242,14 +10578,25 @@ fn draw_slider(r: &NativeRenderer, rect: RectF, ratio: f32, accent: Rgba) {
         rect.w,
         rail_h,
         2.5,
-        Rgba::new(1.0, 1.0, 1.0, 0.22),
+        Rgba::new(1.0, 1.0, 1.0, 0.18),
     );
     let fill_w = (rect.w * ratio.clamp(0.0, 1.0)).max(0.0);
     if fill_w > 1.0 {
+        // Subtle ambient glow + vibrant filled rail
+        r.fill_rounded_rect(
+            rect.x,
+            mid_y - rail_h * 0.5 - 1.2,
+            fill_w,
+            rail_h + 2.4,
+            3.5,
+            accent.with_alpha(0.24),
+        );
         r.fill_rounded_rect(rect.x, mid_y - rail_h * 0.5, fill_w, rail_h, 2.5, accent);
     }
     let thumb_x = rect.x + fill_w;
-    r.fill_circle(thumb_x, mid_y, 6.2, Rgba::new(1.0, 1.0, 1.0, 0.98));
+    r.fill_circle(thumb_x, mid_y, 9.0, accent.with_alpha(0.20));
+    r.fill_circle(thumb_x, mid_y + 0.8, 6.4, Rgba::new(0.0, 0.0, 0.0, 0.24));
+    r.fill_circle(thumb_x, mid_y, 6.2, Rgba::new(1.0, 1.0, 1.0, 0.99));
 }
 
 fn draw_wavy_progress(
@@ -9316,10 +11663,15 @@ mod tests {
         ui.set_anchor(true, 0);
         // Settle springs onto target dimensions
         let (tw, th, tr) = ui.target_size();
+        ui.w_spring.snap(tw);
+        ui.h_spring.snap(th);
+        ui.r_spring.snap(tr);
+        let tx = ui.target_x(tw);
+        ui.x_spring.snap(tx);
         ui.cur_w = tw;
         ui.cur_h = th;
         ui.cur_r = tr;
-        ui.cur_x = ui.target_x(tw);
+        ui.cur_x = tx;
         assert!(
             !ui.is_animating(),
             "show_fps_overlay must observe real FPS without spinning the render loop while idle"
@@ -9438,10 +11790,15 @@ mod tests {
         };
         let mut ui = UiState::new(AppConfig::default(), hw);
         let (tw, th, tr) = ui.target_size();
+        ui.w_spring.snap(tw);
+        ui.h_spring.snap(th);
+        ui.r_spring.snap(tr);
+        let tx = ui.target_x(tw);
+        ui.x_spring.snap(tx);
         ui.cur_w = tw;
         ui.cur_h = th;
         ui.cur_r = tr;
-        ui.cur_x = ui.target_x(tw);
+        ui.cur_x = tx;
         ui.focus_running = true;
         ui.focus_last_tick = Instant::now();
         assert!(
@@ -9455,9 +11812,9 @@ mod tests {
     #[test]
     fn wheel_cycles_expanded_pages_and_controls_volume_when_collapsed() {
         let hw = HardwareProfile {
-            detected_refresh_hz: 60,
-            effective_fps_target: 60,
-            effective_hit_test_hz: 60,
+            detected_refresh_hz: 165,
+            effective_fps_target: 165,
+            effective_hit_test_hz: 165,
             cpu_cores: 4,
             total_ram_gb: 8.0,
             app_ram_mb: 10.0,
@@ -9470,10 +11827,15 @@ mod tests {
             Some(UiEffect::AdjustVolume(4))
         ));
 
-        // Expanded Island -> wheel down cycles Media -> Focus -> Shelf -> Perf -> Media
+        // Expanded Island -> wheel down cycles Media -> Display -> Ime -> Focus -> Shelf -> Perf -> Media
         ui.expanded = true;
         assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
         assert!(!ui.wants_live_sys_stats());
+        let fx_disp = ui.on_wheel(-120);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Display);
+        assert!(matches!(fx_disp.first(), Some(UiEffect::RefreshMonitors)));
+        assert!(ui.on_wheel(-120).is_empty());
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Ime);
         assert!(ui.on_wheel(-120).is_empty());
         assert_eq!(ui.expanded_panel, ExpandedPanel::Focus);
         assert!(ui.on_wheel(-120).is_empty());
@@ -9487,6 +11849,31 @@ mod tests {
         // Wheel up cycles backwards
         assert!(ui.on_wheel(120).is_empty());
         assert_eq!(ui.expanded_panel, ExpandedPanel::Perf);
+    }
+
+    #[test]
+    fn second_order_spring_settles_cleanly_at_165hz_without_120hz_cap() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 165,
+            effective_fps_target: 165,
+            effective_hit_test_hz: 165,
+            cpu_cores: 8,
+            total_ram_gb: 16.0,
+            app_ram_mb: 12.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.expanded = true;
+        assert!(ui.is_spring_moving());
+        // Must lock to native 165Hz (~6060us), NOT 120Hz (8333us) which causes 3:2 beat judder!
+        assert!(ui.desired_frame_us(165) <= 6_100);
+        let dt = 1.0 / 165.0;
+        for _ in 0..165 {
+            ui.tick(dt);
+        }
+        assert!(!ui.is_spring_moving(), "Spring must converge within 1s");
+        let (tw, th, _) = ui.target_size();
+        assert!((ui.cur_w - tw).abs() < 0.1);
+        assert!((ui.cur_h - th).abs() < 0.1);
     }
 
     #[test]

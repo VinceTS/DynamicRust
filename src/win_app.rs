@@ -1,6 +1,7 @@
-﻿use crate::{audio, config, i18n, lyrics, media, notifications, perf, system, tray};
+use crate::{audio, config, display, i18n, ime, lyrics, media, notifications, perf, system, tray};
 use crate::audio::{AudioDevice, AudioSpectrum, VolumeState};
 use crate::config::AppConfig;
+use crate::ime::ImeController;
 use crate::lyrics::LyricsController;
 use crate::media::{MediaCommand, MediaController};
 use crate::notifications::{NotifWake, NotificationController};
@@ -74,6 +75,7 @@ const WM_APP_LYRICS: u32 = WM_APP + 8;
 const WM_APP_REVEAL: u32 = WM_APP + 9;
 const WM_APP_TRAY_MENU: u32 = WM_APP + 10;
 const WM_APP_FOREGROUND_CHECK: u32 = WM_APP + 11;
+const WM_APP_IME_TOGGLED: u32 = WM_APP + 12;
 const WM_CONTEXTMENU: u32 = 0x007B;
 
 const SINGLE_INSTANCE_MUTEX_NAME: PCWSTR = w!("Local\\Rustamic_DynamicRust_SingleInstance_v1");
@@ -369,6 +371,7 @@ struct AppContext {
     lyrics_ctrl: LyricsController,
     notif_ctrl: NotificationController,
     sys_ctrl: SystemController,
+    ime_ctrl: ImeController,
     volume_latest: Arc<Mutex<VolumeState>>,
     audio_devices_latest: Arc<Mutex<Vec<AudioDevice>>>,
     spectrum: AudioSpectrum,
@@ -991,11 +994,12 @@ fn set_hover_guard_ms(ctx: &mut AppContext, ms: u32) {
 }
 
 fn check_fullscreen_state(ctx: &mut AppContext) {
+    let fs_active = system::is_fullscreen_app_active(ctx.hwnd);
+    ctx.ime_ctrl.set_fullscreen(fs_active);
     if !ctx.visible || ctx.ui.settings_open || ctx.drag.active {
         return;
     }
-    let should_hide =
-        ctx.ui.config.fullscreen_auto_hide && system::is_fullscreen_app_active(ctx.hwnd);
+    let should_hide = ctx.ui.config.fullscreen_auto_hide && fs_active;
     if should_hide && !ctx.hidden_by_fullscreen {
         ctx.hidden_by_fullscreen = true;
         ctx.ui.expanded = false;
@@ -1258,8 +1262,50 @@ fn apply_effects(ctx: &mut AppContext, effects: Vec<UiEffect>) {
                 ctx.dpi = actual_dpi;
                 ctx.win_rect = rect;
                 ctx.ui.set_anchor(expand_up, align);
+                ctx.ime_ctrl.sync_config(&ctx.ui.config);
+                ctx.ui
+                    .set_monitors(display::enumerate_monitors(&ctx.ui.config.display_presets));
                 refresh_monitor_hz(ctx);
                 sync_timers(ctx);
+            }
+            UiEffect::SyncImeConfig => {
+                ctx.ime_ctrl.sync_config(&ctx.ui.config);
+            }
+            UiEffect::RefreshMonitors => {
+                ctx.ui
+                    .set_monitors(display::enumerate_monitors(&ctx.ui.config.display_presets));
+            }
+            UiEffect::ApplyDisplayMode {
+                device_name,
+                mode,
+                is_revert,
+            } => {
+                let prev = ctx
+                    .ui
+                    .monitors
+                    .iter()
+                    .find(|m| m.device_name == device_name)
+                    .map(|m| m.current)
+                    .unwrap_or(mode);
+                match display::apply_mode(&device_name, mode) {
+                    Ok(()) => {
+                        ctx.ui.set_monitors(display::enumerate_monitors(
+                            &ctx.ui.config.display_presets,
+                        ));
+                        ctx.ui
+                            .on_display_mode_applied(&device_name, prev, mode, is_revert);
+                        refresh_monitor_hz(ctx);
+                        let (_, _, expand_up, align, rect, actual_dpi) =
+                            position_window(ctx.hwnd, &ctx.ui.config, ctx.dpi);
+                        ctx.dpi = actual_dpi;
+                        ctx.win_rect = rect;
+                        ctx.ui.set_anchor(expand_up, align);
+                        sync_timers(ctx);
+                    }
+                    Err(e) => {
+                        ctx.ui.on_display_mode_failed(e);
+                    }
+                }
             }
         }
     }
@@ -1762,6 +1808,14 @@ unsafe extern "system" fn wnd_proc(
             });
             LRESULT(0)
         }
+        WM_APP_IME_TOGGLED => {
+            let vietnamese = wparam.0 != 0;
+            with_ctx(|ctx| {
+                ctx.ui.on_ime_toggled_external(vietnamese);
+                let _ = config::save_config(&ctx.ui.config);
+            });
+            LRESULT(0)
+        }
         WM_APP_TRAY => {
             let event = (lparam.0 & 0xFFFF) as u32;
             if event == WM_RBUTTONUP || event == WM_CONTEXTMENU {
@@ -1886,6 +1940,8 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_DISPLAYCHANGE => {
             with_ctx(|ctx| {
+                ctx.ui
+                    .set_monitors(display::enumerate_monitors(&ctx.ui.config.display_presets));
                 if !ctx.drag.active {
                     extend_dwm_glass_frame(ctx.hwnd);
                     let (_, _, expand_up, align, rect, actual_dpi) =
@@ -2127,6 +2183,8 @@ pub fn run() {
 
     let mut ui_state = UiState::new(initial_cfg.clone(), hw_profile);
     ui_state.set_anchor(init_expand_up, init_align);
+    ui_state.set_monitors(display::enumerate_monitors(&initial_cfg.display_presets));
+    let ime_ctrl = ime::ImeController::start(&initial_cfg, hwnd, WM_APP_IME_TOGGLED);
     let wm_taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
     let tray_icon = TrayIcon::new(hwnd, WM_APP_TRAY);
 
@@ -2152,6 +2210,7 @@ pub fn run() {
             lyrics_ctrl,
             notif_ctrl,
             sys_ctrl,
+            ime_ctrl,
             volume_latest,
             audio_devices_latest,
             spectrum,
@@ -2299,14 +2358,18 @@ pub fn run() {
 
                 if animating || ctx.ui.dirty || deadline_due {
                     let now = Instant::now();
-                    // When waking from static kernel sleep (`!animating`), start frame 0 with a crisp
-                    // 120Hz `dt` instead of a clamped 50ms jump so lyric transitions NEVER skip their opening frames!
+                    let target_hz = perf::resolve_fps_target(
+                        ctx.perf.detected_refresh_hz,
+                        ctx.ui.config.target_fps,
+                    );
+                    // When waking from static kernel sleep (`!animating`), start frame 0 with exact
+                    // native monitor cadence so springs & transitions never lurch on frame 1!
                     let dt = if animating {
                         now.duration_since(last_frame)
                             .as_secs_f32()
-                            .clamp(0.001, 0.033)
+                            .clamp(0.0005, 0.033)
                     } else {
-                        1.0 / 120.0
+                        1.0 / (target_hz.clamp(60, 360) as f32)
                     };
                     last_frame = now;
 
@@ -2347,15 +2410,24 @@ pub fn run() {
                         ctx.ui.render(renderer);
                     }
 
-                    // Schedule next wake: continuous animation budget OR single one-shot deadline sleep!
+                    // Schedule next wake: true native VSync pacing without artificial +1ms oversleep!
                     if ctx.ui.is_animating() {
-                        let target_hz = perf::resolve_fps_target(
-                            ctx.perf.detected_refresh_hz,
-                            ctx.ui.config.target_fps,
-                        );
                         let frame_budget_us = ctx.ui.desired_frame_us(target_hz);
                         let spent_us = now.elapsed().as_micros() as u64;
-                        let frame_sleep = frame_budget_us.saturating_sub(spent_us).max(1000);
+                        let vsync_locked = !ctx.ui.config.uncap_fps
+                            && ctx.ui.wants_native_vsync()
+                            && ctx.ui.config.target_fps == 0;
+                        let frame_sleep = if vsync_locked {
+                            // Present1(1) already aligns to DWM VBlank; only sleep the true remaining
+                            // lead time (minus 450us wakeup margin) so we never miss a 144Hz/165Hz/240Hz VBlank!
+                            if spent_us + 700 < frame_budget_us {
+                                frame_budget_us - spent_us - 450
+                            } else {
+                                0
+                            }
+                        } else {
+                            frame_budget_us.saturating_sub(spent_us).max(500)
+                        };
                         wait_us = Some(match ctx.ui.next_deadline_us() {
                             Some(d) => frame_sleep.min(d),
                             None => frame_sleep,

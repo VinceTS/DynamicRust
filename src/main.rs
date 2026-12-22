@@ -13,7 +13,9 @@ mod audio;
 #[cfg(target_os = "windows")]
 mod backdrop;
 mod config;
+mod display;
 mod i18n;
+mod ime;
 mod lyrics;
 #[cfg_attr(target_os = "linux", path = "linux/media.rs")]
 #[cfg_attr(target_os = "macos", path = "macos/media.rs")]

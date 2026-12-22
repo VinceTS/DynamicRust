@@ -550,6 +550,37 @@ impl CoreRuntime {
                     self.reposition_requested = true;
                     self.ui.dirty = true;
                 }
+                UiEffect::SyncImeConfig => {}
+                UiEffect::RefreshMonitors => {
+                    self.ui.set_monitors(crate::display::enumerate_monitors(
+                        &self.ui.config.display_presets,
+                    ));
+                }
+                UiEffect::ApplyDisplayMode {
+                    device_name,
+                    mode,
+                    is_revert,
+                } => {
+                    let prev = self
+                        .ui
+                        .monitors
+                        .iter()
+                        .find(|m| m.device_name == device_name)
+                        .map(|m| m.current)
+                        .unwrap_or(mode);
+                    match crate::display::apply_mode(&device_name, mode) {
+                        Ok(()) => {
+                            self.ui.set_monitors(crate::display::enumerate_monitors(
+                                &self.ui.config.display_presets,
+                            ));
+                            self.ui
+                                .on_display_mode_applied(&device_name, prev, mode, is_revert);
+                        }
+                        Err(e) => {
+                            self.ui.on_display_mode_failed(e);
+                        }
+                    }
+                }
             }
         }
     }

@@ -15,6 +15,21 @@ pub struct QuickApp {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayPresetConfig {
+    pub device_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub hz: u32,
+    #[serde(default = "default_scaling_str")]
+    pub scaling: String, // "default" | "stretch" | "center"
+}
+
+fn default_scaling_str() -> String {
+    "default".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
     pub glass_preset: String,       // "liquid" | "frosted" | "smoked" | "crystal"
@@ -93,6 +108,21 @@ pub struct AppConfig {
     pub language: String,           // "en" | "vi" | "zh"
     pub enabled_tabs: Vec<String>,
     pub quick_apps: Vec<QuickApp>,
+    // EVKey-style Vietnamese Input Method (IME)
+    pub ime_enabled: bool,                  // master toggle for built-in Vietnamese IME hook
+    pub ime_vietnamese: bool,               // active typing language: true = VI, false = EN
+    pub ime_method: String,                 // "telex" | "vni" | "simple-telex"
+    pub ime_modern_tone: bool,              // true = hoà/thuý, false = hòa/thúy
+    pub ime_free_tone: bool,                // allow tone & diacritic keys anywhere in word
+    pub ime_auto_restore: bool,             // auto-restore invalid Vietnamese / English words
+    pub ime_fix_browser: bool,              // fix Chrome/Edge/Electron address bar autocomplete
+    pub ime_auto_disable_fullscreen: bool,  // auto-bypass Vietnamese typing in fullscreen games
+    pub ime_show_badge: bool,               // show compact VI/EN quick-toggle badge in collapsed pill
+    pub ime_hotkey: String,                 // "ctrl-shift" | "alt-z" | "off"
+    // Per-Monitor Gaming Display Switcher
+    pub display_confirm_revert: bool,       // show 12s Keep/Revert safety bar on resolution switch
+    pub display_default_scaling: String,    // "default" | "stretch" | "center"
+    pub display_presets: Vec<DisplayPresetConfig>, // user-pinned per-monitor gaming presets
 }
 
 impl Default for AppConfig {
@@ -200,6 +230,19 @@ impl Default for AppConfig {
                     color: "#34d399".to_string(),
                 },
             ],
+            ime_enabled: false,
+            ime_vietnamese: true,
+            ime_method: "telex".to_string(),
+            ime_modern_tone: true,
+            ime_free_tone: true,
+            ime_auto_restore: true,
+            ime_fix_browser: true,
+            ime_auto_disable_fullscreen: true,
+            ime_show_badge: true,
+            ime_hotkey: "ctrl-shift".to_string(),
+            display_confirm_revert: true,
+            display_default_scaling: "stretch".to_string(),
+            display_presets: Vec::new(),
         }
     }
 }
