@@ -58,7 +58,7 @@ impl Spring1D {
     }
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct RectF {
     pub x: f32,
     pub y: f32,
@@ -556,9 +556,11 @@ pub struct UiState {
     pub audio_scroll_y: f32,
     pub audio_target_scroll_y: f32,
     pub audio_max_scroll: f32,
+    pub audio_list_rect: RectF,
     pub shortcuts_scroll_y: f32,
     pub shortcuts_target_scroll_y: f32,
     pub shortcuts_max_scroll: f32,
+    pub shortcuts_list_rect: RectF,
     pub shortcut_draft: Option<ShortcutDraft>,
     pub recording_hotkey: bool,
     pub hotkey_conflicts: Vec<String>,
@@ -574,6 +576,7 @@ pub struct UiState {
     pub display_scroll_y: f32,
     pub display_target_scroll_y: f32,
     pub display_max_scroll: f32,
+    pub display_list_rect: RectF,
     pub display_revert: Option<DisplayRevertState>,
     pub display_status_error: Option<(String, Instant)>,
 
@@ -723,9 +726,11 @@ impl UiState {
             audio_scroll_y: 0.0,
             audio_target_scroll_y: 0.0,
             audio_max_scroll: 0.0,
+            audio_list_rect: RectF::default(),
             shortcuts_scroll_y: 0.0,
             shortcuts_target_scroll_y: 0.0,
             shortcuts_max_scroll: 0.0,
+            shortcuts_list_rect: RectF::default(),
             shortcut_draft: None,
             recording_hotkey: false,
             hotkey_conflicts: Vec::new(),
@@ -739,6 +744,7 @@ impl UiState {
             display_scroll_y: 0.0,
             display_target_scroll_y: 0.0,
             display_max_scroll: 0.0,
+            display_list_rect: RectF::default(),
             display_revert: None,
             display_status_error: None,
             expanded: false,
@@ -996,6 +1002,12 @@ impl UiState {
             self.panel_anim = if self.config.reduce_motion { 1.0 } else { 0.0 };
             self.expanded_panel = next;
             self.audio_picker_open = false;
+            self.audio_scroll_y = 0.0;
+            self.audio_target_scroll_y = 0.0;
+            self.shortcuts_scroll_y = 0.0;
+            self.shortcuts_target_scroll_y = 0.0;
+            self.display_scroll_y = 0.0;
+            self.display_target_scroll_y = 0.0;
             self.dirty = true;
         }
     }
@@ -2264,6 +2276,31 @@ impl UiState {
         }
     }
 
+    /// Immediately collapses the expanded Dynamic Island when the user clicks anywhere outside
+    /// its bounds (e.g. while waiting out the 2s hover-leave grace period or in manual mode).
+    pub fn on_outside_click(&mut self) -> Vec<UiEffect> {
+        let mut effects = Vec::new();
+        if !self.expanded || self.settings_open || self.active_slider.is_some() {
+            return effects;
+        }
+        self.hovered = false;
+        self.hover_open_at = None;
+        self.collapse_at = None;
+        self.expanded = false;
+        self.audio_picker_open = false;
+        if self.focused_field.is_some() || self.recording_hotkey {
+            self.focused_field = None;
+            self.recording_hotkey = false;
+            effects.push(UiEffect::SetFocusable(false));
+        }
+        self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
+        if self.config.auto_hide_edge && !self.expand_up {
+            self.edge_reveal_until = Some(Instant::now() + std::time::Duration::from_millis(650));
+        }
+        self.dirty = true;
+        effects
+    }
+
     pub fn on_volume_external(&mut self, vol: VolumeState) {
         self.volume = vol;
         if self.config.show_volume_hud && !self.expanded {
@@ -3082,10 +3119,18 @@ impl UiState {
             ) {
                 effects.push(UiEffect::SaveConfig);
             }
-            if !self.hovered && !self.settings_open && self.config.instant_collapse {
-                self.expanded = false;
-                self.audio_picker_open = false;
-                self.idle_trim_at = Some(Instant::now() + std::time::Duration::from_millis(1200));
+            if !self.hovered && !self.settings_open && self.expanded {
+                if self.config.instant_collapse {
+                    self.expanded = false;
+                    self.audio_picker_open = false;
+                    self.idle_trim_at =
+                        Some(Instant::now() + std::time::Duration::from_millis(1200));
+                } else if self.config.auto_collapse_ms > 0 {
+                    self.collapse_at = Some(
+                        Instant::now()
+                            + std::time::Duration::from_millis(self.config.auto_collapse_ms as u64),
+                    );
+                }
             }
             self.dirty = true;
         }
@@ -3109,6 +3154,10 @@ impl UiState {
         } else if self.show_now_playing()
             && self.expanded_panel == ExpandedPanel::Audio
             && self.audio_max_scroll > 0.5
+            && (self.audio_list_rect.w <= 0.0
+                || self.audio_list_rect.contains(self.mouse_x, self.mouse_y))
+            && ((delta < 0 && self.audio_target_scroll_y < self.audio_max_scroll - 0.5)
+                || (delta > 0 && self.audio_target_scroll_y > 0.5))
         {
             self.audio_target_scroll_y = (self.audio_target_scroll_y - (delta as f32) * 0.42)
                 .clamp(0.0, self.audio_max_scroll);
@@ -3120,6 +3169,10 @@ impl UiState {
             && self.expanded_panel == ExpandedPanel::Shortcuts
             && self.shortcut_draft.is_none()
             && self.shortcuts_max_scroll > 0.5
+            && (self.shortcuts_list_rect.w <= 0.0
+                || self.shortcuts_list_rect.contains(self.mouse_x, self.mouse_y))
+            && ((delta < 0 && self.shortcuts_target_scroll_y < self.shortcuts_max_scroll - 0.5)
+                || (delta > 0 && self.shortcuts_target_scroll_y > 0.5))
         {
             self.shortcuts_target_scroll_y = (self.shortcuts_target_scroll_y
                 - (delta as f32) * 0.42)
@@ -3132,6 +3185,10 @@ impl UiState {
             && self.expanded_panel == ExpandedPanel::Display
             && self.display_show_all_modes
             && self.display_max_scroll > 0.5
+            && (self.display_list_rect.w <= 0.0
+                || self.display_list_rect.contains(self.mouse_x, self.mouse_y))
+            && ((delta < 0 && self.display_target_scroll_y < self.display_max_scroll - 0.5)
+                || (delta > 0 && self.display_target_scroll_y > 0.5))
         {
             self.display_target_scroll_y = (self.display_target_scroll_y - (delta as f32) * 0.42)
                 .clamp(0.0, self.display_max_scroll);
@@ -6109,6 +6166,12 @@ impl UiState {
 
             let list_y = seg_y + seg_h + 8.0;
             let list_h = (panel_y + panel_h - list_y - 8.0).max(40.0);
+            self.audio_list_rect = RectF {
+                x: inner_x,
+                y: list_y,
+                w: inner_w,
+                h: list_h,
+            };
             let row_h = 52.0;
             let row_gap = 6.0;
 
@@ -6638,6 +6701,12 @@ impl UiState {
                     let card_h = 54.0;
                     let rows = self.config.shortcuts.len().div_ceil(cols);
                     let total_h = rows as f32 * (card_h + gap_y) - gap_y;
+                    self.shortcuts_list_rect = RectF {
+                        x: inner_x,
+                        y: list_y,
+                        w: inner_w,
+                        h: list_h,
+                    };
                     self.shortcuts_max_scroll = (total_h - list_h).max(0.0);
                     self.shortcuts_target_scroll_y = self
                         .shortcuts_target_scroll_y
@@ -7573,6 +7642,12 @@ impl UiState {
                 // Scrollable mode list
                 let list_y = y;
                 let list_h = (panel_y + panel_h - list_y - 6.0).max(40.0);
+                self.display_list_rect = RectF {
+                    x: inner_x,
+                    y: list_y,
+                    w: inner_w,
+                    h: list_h,
+                };
                 let filtered = mon_clone
                     .filtered_modes(self.display_aspect_filter, self.display_hz_filter);
                 let row_h = 27.0;
@@ -14925,5 +15000,82 @@ mod tests {
         assert_eq!(free.preset, None);
         assert!((free.left - 420.0).abs() < 0.01);
         assert!((free.top - 360.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn audio_menu_wheel_passes_through_at_scroll_bounds_and_outside_list() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let mut ui = UiState::new(AppConfig::default(), hw);
+        ui.expanded = true;
+        ui.expanded_panel = ExpandedPanel::Audio;
+        ui.audio_max_scroll = 40.0;
+        ui.audio_list_rect = RectF {
+            x: 100.0,
+            y: 100.0,
+            w: 300.0,
+            h: 120.0,
+        };
+        // Pointer inside list: scrolling up at top (0.0) immediately goes back to Media
+        ui.mouse_x = 200.0;
+        ui.mouse_y = 150.0;
+        ui.on_wheel(120);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Media);
+
+        // Return to Audio with scrollable content: first wheel down scrolls list to bottom,
+        // second wheel down advances to Shortcuts instead of trapping the user!
+        ui.on_wheel(-120);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Audio);
+        ui.audio_max_scroll = 40.0;
+        ui.on_wheel(-120);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Audio);
+        assert!((ui.audio_target_scroll_y - 40.0).abs() < 0.1);
+        ui.on_wheel(-120);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Shortcuts);
+
+        // Pointer outside list (e.g. header or bottom nav) switches menu immediately even mid-list
+        ui.expanded_panel = ExpandedPanel::Audio;
+        ui.audio_max_scroll = 80.0;
+        ui.audio_target_scroll_y = 20.0;
+        ui.mouse_x = 200.0;
+        ui.mouse_y = 40.0;
+        ui.on_wheel(-120);
+        assert_eq!(ui.expanded_panel, ExpandedPanel::Shortcuts);
+    }
+
+    #[test]
+    fn hover_leave_waits_two_seconds_and_outside_click_collapses_immediately() {
+        let hw = HardwareProfile {
+            detected_refresh_hz: 60,
+            effective_fps_target: 60,
+            effective_hit_test_hz: 60,
+            cpu_cores: 4,
+            total_ram_gb: 8.0,
+            app_ram_mb: 10.0,
+        };
+        let cfg = AppConfig::default();
+        assert!(!cfg.instant_collapse);
+        assert_eq!(cfg.auto_collapse_ms, 2000);
+
+        let mut ui = UiState::new(cfg, hw);
+        ui.expanded = true;
+        ui.hovered = true;
+        ui.on_hover_leave();
+        // Must remain expanded while waiting the 2s grace period
+        assert!(ui.expanded);
+        assert!(ui.collapse_at.is_some());
+        let dl = ui.next_deadline_us().expect("2s collapse deadline");
+        assert!(dl > 1_500_000 && dl <= 2_050_000);
+
+        // Clicking outside collapses immediately
+        let _ = ui.on_outside_click();
+        assert!(!ui.expanded);
+        assert!(ui.collapse_at.is_none());
     }
 }

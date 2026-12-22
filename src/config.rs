@@ -143,9 +143,17 @@ pub fn default_shortcuts() -> Vec<CustomShortcut> {
     ]
 }
 
+const CURRENT_CONFIG_VERSION: u32 = 2;
+
+fn default_legacy_config_version() -> u32 {
+    0
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct AppConfig {
+    #[serde(default = "default_legacy_config_version")]
+    pub config_version: u32,
     pub glass_preset: String,       // "liquid" | "frosted" | "smoked" | "crystal"
     pub glass_opacity: f32,         // 0.20..0.88
     pub specular_intensity: f32,    // 0.0..1.0
@@ -244,6 +252,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
             glass_preset: "liquid".to_string(),
             glass_opacity: 0.56,
             specular_intensity: 0.72,
@@ -261,8 +270,8 @@ impl Default for AppConfig {
             scale: 1.0,
             hover_to_open: true,
             hover_open_delay_ms: 90,
-            instant_collapse: true,
-            auto_collapse_ms: 120,
+            instant_collapse: false,
+            auto_collapse_ms: 2000,
             clock_24h: true,
             show_clock: true,
             show_battery: true,
@@ -382,7 +391,19 @@ pub fn load_config() -> AppConfig {
     if let Ok(meta) = fs::metadata(path) {
         if meta.len() <= 262_144 {
             if let Ok(content) = fs::read_to_string(path) {
-                if let Ok(parsed) = serde_json::from_str::<AppConfig>(&content) {
+                if let Ok(mut parsed) = serde_json::from_str::<AppConfig>(&content) {
+                    if parsed.config_version < CURRENT_CONFIG_VERSION {
+                        if parsed.instant_collapse {
+                            parsed.instant_collapse = false;
+                            if parsed.auto_collapse_ms < 2000 {
+                                parsed.auto_collapse_ms = 2000;
+                            }
+                        } else if parsed.auto_collapse_ms == 120 {
+                            parsed.auto_collapse_ms = 2000;
+                        }
+                        parsed.config_version = CURRENT_CONFIG_VERSION;
+                        let _ = save_config(&parsed);
+                    }
                     return parsed;
                 }
             }

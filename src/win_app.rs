@@ -40,11 +40,12 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, MDT_EFFECTIVE_DPI,
 };
 use windows::Win32::UI::Input::{
-    RegisterRawInputDevices, RAWINPUTDEVICE, RIDEV_INPUTSINK, RIDEV_REMOVE,
+    GetRawInputData, RegisterRawInputDevices, HRAWINPUT, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
+    RIDEV_INPUTSINK, RIDEV_REMOVE, RID_INPUT, RIM_TYPEMOUSE,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetKeyState, ReleaseCapture, SetCapture, VK_CAPITAL, VK_CONTROL, VK_ESCAPE,
-    VK_LWIN, VK_MENU, VK_NUMLOCK, VK_RWIN, VK_SHIFT,
+    VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_NUMLOCK, VK_RBUTTON, VK_RWIN, VK_SHIFT,
 };
 use windows::Win32::UI::Shell::{DragAcceptFiles, DragFinish, DragQueryFileW, HDROP};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -55,9 +56,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetTimer, SetWindowDisplayAffinity, SetWindowLongW, SetWindowPos,
     ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, EVENT_SYSTEM_FOREGROUND,
     EVENT_SYSTEM_MENUPOPUPEND, GWLP_HWNDPARENT, GWL_EXSTYLE, GW_HWNDPREV, HWND_TOPMOST, IDC_ARROW,
-    MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE, PM_REMOVE, QS_ALLINPUT, SM_CXSCREEN,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSENDCHANGING,
-    SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
+    MSG, MWMO_INPUTAVAILABLE, PBT_APMPOWERSTATUSCHANGE, PM_REMOVE, QS_ALLINPUT,
+    RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN,
+    SM_CXSCREEN, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER,
+    SWP_NOSENDCHANGING, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, WDA_EXCLUDEFROMCAPTURE, WDA_NONE,
     WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_APP, WM_CAPTURECHANGED, WM_CHAR, WM_COMMAND,
     WM_DESTROY, WM_DEVICECHANGE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DROPFILES, WM_HOTKEY,
     WM_INPUT, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE,
@@ -391,6 +393,8 @@ struct AppContext {
     prev_bt_names: Vec<String>,
     pending_drag_out_path: Option<String>,
     pending_browse_app: bool,
+    modal_dialog_open: bool,
+    outside_btn_down: bool,
     drag: DragState,
     last_capsule_click: Option<(Instant, POINT, bool)>,
     click_through: bool,
@@ -1540,7 +1544,40 @@ unsafe extern "system" fn wnd_proc(
                 }
                 let ctrl_now = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
                 let ctrl_changed = ctrl_now != ctx.ctrl_held;
-                evaluate_hover_from_cursor(ctx, ctrl_changed);
+
+                // Only decode Raw Input packet when expanded so collapsed idle stays zero-overhead
+                let mut raw_click_down = false;
+                if ctx.ui.expanded
+                    && !ctx.ui.settings_open
+                    && ctx.ui.active_slider.is_none()
+                    && !ctx.drag.active
+                    && !ctx.modal_dialog_open
+                {
+                    let mut raw = RAWINPUT::default();
+                    let mut size = std::mem::size_of::<RAWINPUT>() as u32;
+                    let read = GetRawInputData(
+                        HRAWINPUT(lparam.0 as *mut _),
+                        RID_INPUT,
+                        Some((&mut raw as *mut RAWINPUT).cast()),
+                        &mut size,
+                        std::mem::size_of::<RAWINPUTHEADER>() as u32,
+                    );
+                    if read != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE.0 {
+                        let btn_flags = raw.data.mouse.Anonymous.Anonymous.usButtonFlags as u32;
+                        raw_click_down = (btn_flags
+                            & (RI_MOUSE_LEFT_BUTTON_DOWN
+                                | RI_MOUSE_RIGHT_BUTTON_DOWN
+                                | RI_MOUSE_MIDDLE_BUTTON_DOWN))
+                            != 0;
+                    }
+                }
+
+                evaluate_hover_from_cursor(ctx, ctrl_changed || raw_click_down);
+                if raw_click_down && !ctx.ui.hovered {
+                    let eff = ctx.ui.on_outside_click();
+                    apply_effects(ctx, eff);
+                    sync_timers(ctx);
+                }
                 if ctx.hover_guard_ms == 16 {
                     set_hover_guard_ms(ctx, 120);
                 }
@@ -2030,7 +2067,24 @@ unsafe extern "system" fn wnd_proc(
                     if raw_silent {
                         let ctrl_now = GetAsyncKeyState(VK_CONTROL.0 as i32) < 0;
                         let ctrl_changed = ctrl_now != ctx.ctrl_held;
-                        let moved = evaluate_hover_from_cursor(ctx, ctrl_changed);
+                        let btn_now = GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0
+                            || GetAsyncKeyState(VK_RBUTTON.0 as i32) < 0
+                            || GetAsyncKeyState(VK_MBUTTON.0 as i32) < 0;
+                        let btn_edge = btn_now && !ctx.outside_btn_down;
+                        ctx.outside_btn_down = btn_now;
+                        let moved = evaluate_hover_from_cursor(ctx, ctrl_changed || btn_edge);
+                        if btn_edge
+                            && !ctx.ui.hovered
+                            && ctx.ui.expanded
+                            && !ctx.ui.settings_open
+                            && ctx.ui.active_slider.is_none()
+                            && !ctx.drag.active
+                            && !ctx.modal_dialog_open
+                        {
+                            let eff = ctx.ui.on_outside_click();
+                            apply_effects(ctx, eff);
+                            sync_timers(ctx);
+                        }
                         if moved {
                             set_hover_guard_ms(ctx, 16);
                         } else if ctx.hover_guard_ms != 120 {
@@ -2501,6 +2555,8 @@ pub fn run() {
             prev_bt_names: Vec::new(),
             pending_drag_out_path: None,
             pending_browse_app: false,
+            modal_dialog_open: false,
+            outside_btn_down: false,
             drag: DragState::default(),
             last_capsule_click: None,
             click_through: true,
@@ -2734,23 +2790,30 @@ pub fn run() {
         });
 
         if let Some(path) = drag_out_path {
+            with_ctx(|ctx| ctx.modal_dialog_open = true);
             unsafe {
                 let _ = ReleaseCapture();
             }
             let _ = system::start_file_drag_out(&path);
-            with_ctx(sync_taskbar_owner);
+            with_ctx(|ctx| {
+                ctx.modal_dialog_open = false;
+                sync_taskbar_owner(ctx);
+            });
         }
 
         if browse_app {
+            with_ctx(|ctx| ctx.modal_dialog_open = true);
             unsafe {
                 let _ = ReleaseCapture();
             }
-            if let Some(selected) = shortcuts::browse_app_file(hwnd) {
-                with_ctx(|ctx| {
-                    ctx.ui.on_browse_app_selected(selected);
-                });
-            }
-            with_ctx(sync_taskbar_owner);
+            let selected = shortcuts::browse_app_file(hwnd);
+            with_ctx(|ctx| {
+                ctx.modal_dialog_open = false;
+                if let Some(path) = selected {
+                    ctx.ui.on_browse_app_selected(path);
+                }
+                sync_taskbar_owner(ctx);
+            });
         }
 
         unsafe {
